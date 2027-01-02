@@ -294,6 +294,20 @@ impl MailSource for Watched {
         })
     }
 
+    fn trash_folder<'a>(&'a self, folder: &'a str) -> BoxFuture<'a, Result<Option<RemoteFolder>>> {
+        Box::pin(async move {
+            let _running = self.start(Lane::Change);
+            self.source.trash_folder(folder).await
+        })
+    }
+
+    fn delete_folder<'a>(&'a self, folder: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let _running = self.start(Lane::Change);
+            self.source.delete_folder(folder).await
+        })
+    }
+
     fn apply<'a>(&'a self, action: &'a Action) -> BoxFuture<'a, Result<Applied>> {
         Box::pin(async move {
             let _running = self.start(Lane::Change);

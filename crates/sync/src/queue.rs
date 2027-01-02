@@ -380,6 +380,8 @@ impl Queue {
         tx.execute_batch(crate::folder_moves::RELEASE_ALL).db()?;
         crate::progress::recover(&tx)?;
         tx.commit().db()?;
+        conn.execute_batch(crate::jobs::MAY_BE_DONE).db()?;
+        crate::jobs::all_may_be_done(&conn)?;
         conn.pragma_update(None, "foreign_keys", true).db()?;
         // Every transaction on this file writes. A deferred one that has read cannot wait for
         // another writer: SQLite fails it at once, also after the server took the change.

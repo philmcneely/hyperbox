@@ -1995,6 +1995,10 @@ impl Engine {
             .remove(&account);
         // A store call that the loop started can still run on a blocking thread.
         self.inner.db.settle().await;
+        let noted = self.inner.db.call(|s| jobs::all_may_be_done(&s.queue.conn));
+        if let Err(e) = noted.await {
+            log::warn!("account {}: the changes that were cut: {e}", account.0);
+        }
         started
     }
 
