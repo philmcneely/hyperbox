@@ -572,6 +572,8 @@ pub struct ThreadListModelRust {
     thread_count: i32,
     /// Reloads started so far: each reload's number orders its answer.
     started: u64,
+    /// The reloads of one query generation that run: a reload for a newer query stops them.
+    reading: (u64, Vec<AbortHandle>),
     /// The number of the last reload applied; an older answer that comes later is dropped.
     applied: u64,
     hidden: HashMap<ThreadId, Hidden>,
@@ -1045,87 +1047,110 @@ impl qobject::ThreadListModel {
         // The store can still list the Threads that leave: without them the page is short, and an
         // Inbox with more mail looks empty.
         let leaving = Arc::new(self.leaving(number));
+        let new_search = view.search.is_some() && self.rows_generation != generation;
+        let mut many = view.search.is_some() && self.page_rows() >= PAGE as usize;
         let qt = self.qt_thread();
         let s = service();
-        s.spawn(async move {
+        if self.reading.0 != generation {
+            let (_, old) = std::mem::take(&mut self.as_mut().rust_mut().reading);
+            old.iter().for_each(AbortHandle::abort);
+        }
+        let task = s.spawn(async move {
             let page = Page {
                 before: None,
                 limit: limit.saturating_add(leaving.len()),
             };
+            if new_search {
+                let view = view.clone();
+                let first = s
+                    .list_read(move |store| store.threads(&view.query(store)?, page))
+                    .await;
+                // An error comes again in the whole read, which reports it.
+                if let Ok(threads) = first {
+                    many = threads.len() >= page.limit as usize;
+                    if many {
+                        let rows = rows(s, threads);
+                        let _ = qt.queue(move |model| model.show_first(generation, rows));
+                    }
+                }
+            }
             let gone = leaving.clone();
             let pinned = pinned(s, &view).await;
             let pinned_ids: HashSet<ThreadId> = pinned.keys().copied().collect();
-            let read = s
-                .list_read(move |store| {
-                    let folders = view.folders(store)?;
-                    if view.mailbox == Mailbox::Drafts && view.search.is_none() {
-                        let mut headers =
-                            store.draft_headers(view.scope, draft_limit.saturating_add(1))?;
-                        let more = headers.len() > draft_limit as usize;
-                        headers.truncate(draft_limit as usize);
-                        let total = Count {
-                            threads: headers.len() as u32,
-                            unread: 0,
-                        };
-                        let drafts: Vec<_> = headers
-                            .into_iter()
-                            .map(|d| {
-                                serde_json::json!({
-                                    "id": d.id.0, "account": d.account.0, "messageId": d.message_id, "remote": d.remote_id,
-                                    "to": d.to.iter().map(view::display_name).collect::<Vec<_>>(),
-                                    "subject": d.subject, "snippet": d.snippet, "updated": d.date,
-                                })
+            let read = move |store: &dyn Store| {
+                let folders = view.folders(store)?;
+                if view.mailbox == Mailbox::Drafts && view.search.is_none() {
+                    let mut headers =
+                        store.draft_headers(view.scope, draft_limit.saturating_add(1))?;
+                    let more = headers.len() > draft_limit as usize;
+                    headers.truncate(draft_limit as usize);
+                    let total = Count {
+                        threads: headers.len() as u32,
+                        unread: 0,
+                    };
+                    let drafts: Vec<_> = headers
+                        .into_iter()
+                        .map(|d| {
+                            serde_json::json!({
+                                "id": d.id.0, "account": d.account.0, "messageId": d.message_id, "remote": d.remote_id,
+                                "to": d.to.iter().map(view::display_name).collect::<Vec<_>>(),
+                                "subject": d.subject, "snippet": d.snippet, "updated": d.date,
                             })
-                            .collect();
-                        return Ok((
-                            Vec::new(),
-                            total,
-                            total,
-                            Vec::new(),
-                            folders,
-                            Some((serde_json::json!({ "rows": drafts, "more": more }).to_string(), more)),
-                            HashMap::new(),
-                        ));
+                        })
+                        .collect();
+                    return Ok((
+                        Vec::new(),
+                        total,
+                        total,
+                        Vec::new(),
+                        folders,
+                        Some((serde_json::json!({ "rows": drafts, "more": more }).to_string(), more)),
+                        HashMap::new(),
+                    ));
+                }
+                let query = view.query(store)?;
+                let mut threads = store.threads(&query, page)?;
+                window(&mut threads, |t| t.id, limit, |id| leaving.has(id));
+                // A fired reminder holds its Thread on top, wherever its own date is.
+                let checked: Vec<ThreadId> =
+                    checked.into_iter().filter(|id| !pinned.contains_key(id)).collect();
+                read_to_checked(store, &query, &mut threads, &checked, |id| leaving.has(id))?;
+                let matches = store.count(&query)?;
+                if !view.only.any() {
+                    // The Threads of fired reminders are on top; one the store's Inbox
+                    // does not hold counts as a kept row.
+                    let ids: Vec<ThreadId> = pinned.keys().copied().collect();
+                    let rows = if ids.is_empty() { Vec::new() } else { store.thread_rows(&ids)? };
+                    let mut total = matches;
+                    for row in rows.iter().filter(|r| !threads.iter().any(|t| t.id == r.id)) {
+                        total.threads += 1;
+                        total.unread += u32::from(row.unread);
                     }
-                    let query = view.query(store)?;
-                    let mut threads = store.threads(&query, page)?;
-                    window(&mut threads, |t| t.id, limit, |id| leaving.has(id));
-                    // A fired reminder holds its Thread on top, wherever its own date is.
-                    let checked: Vec<ThreadId> =
-                        checked.into_iter().filter(|id| !pinned.contains_key(id)).collect();
-                    read_to_checked(store, &query, &mut threads, &checked, |id| leaving.has(id))?;
-                    let matches = store.count(&query)?;
-                    if !view.only.any() {
-                        // The Threads of fired reminders are on top; one the store's Inbox
-                        // does not hold counts as a kept row.
-                        let ids: Vec<ThreadId> = pinned.keys().copied().collect();
-                        let rows = if ids.is_empty() { Vec::new() } else { store.thread_rows(&ids)? };
-                        let mut total = matches;
-                        for row in rows.iter().filter(|r| !threads.iter().any(|t| t.id == r.id)) {
-                            total.threads += 1;
-                            total.unread += u32::from(row.unread);
-                        }
-                        let extra = display::merge_pinned(&mut threads, rows, &pinned);
-                        let sending = read_sending(store, &query, &sending, &threads, &pinned)?;
-                        return Ok((threads, total, matches, extra, folders, None, sending));
-                    }
-                    let all = view.query_all(store)?;
-                    let total = store.count(&all)?;
-                    let got: HashSet<ThreadId> = threads.iter().map(|t| t.id).collect();
-                    let missing: Vec<ThreadId> =
-                        shown.into_iter().filter(|id| !got.contains(id)).collect();
-                    let mut kept = Vec::new();
-                    if !missing.is_empty() {
-                        let still = store.matching_thread_ids(&all, &missing)?;
-                        let matching: HashSet<ThreadId> =
-                            store.matching_thread_ids(&query, &still)?.into_iter().collect();
-                        kept = still.iter().copied().filter(|id| !matching.contains(id)).collect();
-                        display::merge_kept(&mut threads, store.thread_rows(&still)?);
-                    }
+                    let extra = display::merge_pinned(&mut threads, rows, &pinned);
                     let sending = read_sending(store, &query, &sending, &threads, &pinned)?;
-                    Ok((threads, total, matches, kept, folders, None, sending))
-                })
-                .await;
+                    return Ok((threads, total, matches, extra, folders, None, sending));
+                }
+                let all = view.query_all(store)?;
+                let total = store.count(&all)?;
+                let got: HashSet<ThreadId> = threads.iter().map(|t| t.id).collect();
+                let missing: Vec<ThreadId> =
+                    shown.into_iter().filter(|id| !got.contains(id)).collect();
+                let mut kept = Vec::new();
+                if !missing.is_empty() {
+                    let still = store.matching_thread_ids(&all, &missing)?;
+                    let matching: HashSet<ThreadId> =
+                        store.matching_thread_ids(&query, &still)?.into_iter().collect();
+                    kept = still.iter().copied().filter(|id| !matching.contains(id)).collect();
+                    display::merge_kept(&mut threads, store.thread_rows(&still)?);
+                }
+                let sending = read_sending(store, &query, &sending, &threads, &pinned)?;
+                Ok((threads, total, matches, kept, folders, None, sending))
+            };
+            // The count of a search with many matches reads them all.
+            let read = match many {
+                true => s.search_read(read).await,
+                false => s.list_read(read).await,
+            };
             match read {
                 Ok((mut threads, mut total, mut matches, mut kept, folders, drafts, sending)) => {
                     // The store still counts a Thread that leaves: the counts leave it out too.
@@ -1184,6 +1209,26 @@ impl qobject::ThreadListModel {
                 }
             }
         });
+        let mut rust = self.as_mut().rust_mut();
+        rust.reading.0 = generation;
+        rust.reading.1.retain(|task| !task.is_finished());
+        rust.reading.1.push(task);
+    }
+
+    /// Shows the first page of a new search. Its count comes after it, with the whole read.
+    fn show_first(mut self: Pin<&mut Self>, generation: u64, mut rows: Vec<Row>) {
+        if self.generation != generation
+            || self.rows_generation == generation
+            || self.server.local.is_some()
+            || self.holding()
+        {
+            return;
+        }
+        rows.retain(|r| !self.is_out(r.thread.id));
+        rows.truncate(PAGE as usize);
+        self.as_mut().rust_mut().rows_generation = generation;
+        self.as_mut().replace_rows(rows);
+        self.prune_checked();
     }
 
     /// Takes the answer of a reload, unless a newer one or another view came first.

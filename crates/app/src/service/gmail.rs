@@ -456,6 +456,7 @@ pub(super) mod tests {
                 runtime,
                 engine: parts.engine,
                 reads: parts.reads,
+                searches: Default::default(),
                 accounts: tokio::sync::watch::Sender::new(parts.accounts),
                 account_changes: Default::default(),
                 changes: Default::default(),
