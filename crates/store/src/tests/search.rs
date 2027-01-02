@@ -1,8 +1,12 @@
 //! `threads()`: every query Term, negation, Thread matching, paging, and the two plans.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use hyperbox_core::contract::query::{self, Clause, FolderRef, State, Term};
 use hyperbox_core::contract::store::Count;
 use hyperbox_core::folder_path::nest;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
 use super::*;
 use crate::search::Plan;
@@ -687,6 +691,40 @@ fn both_plans_give_the_same_rows() {
             }
         }
     }
+
+    // The start of a word, typed in the search field: short ones read the text of the newest
+    // Threads first.
+    let every = f.store.search_ids(&Query::default()).unwrap();
+    for input in [
+        "a",
+        "al",
+        "alp",
+        "z",
+        "S",
+        "sam@e",
+        "-alpha e",
+        "alpha b",
+        "in:travel a",
+        "-in:inbox is:unread d",
+        "has:attachment c",
+        "from:sam after:1970-01-01 br",
+        "is:starred -is:automated e",
+    ] {
+        let query = query::parse_search(input).unwrap();
+        let everything = f.store.search_ids(&query).unwrap();
+        for limit in [1, 7, 60] {
+            assert_eq!(pages(&f, &query, limit), everything, "{input} {limit}");
+        }
+        let matching = f.store.matching_thread_ids(&query, &every).unwrap();
+        assert_eq!(matching, everything, "{input}");
+        for some in every.chunks(40) {
+            let wanted: Vec<_> = (some.iter().copied())
+                .filter(|id| everything.contains(id))
+                .collect();
+            let matching = f.store.matching_thread_ids(&query, some).unwrap();
+            assert_eq!(matching, wanted, "{input}");
+        }
+    }
     // Both ways out of the scan plan ran.
     assert!(
         short_scans > 0 && full_scans > 0,
@@ -939,6 +977,97 @@ fn the_scan_probes_messages_by_thread_also_with_an_account_clause() {
         assert!(
             !steps.iter().any(|s| s.contains("account=?")),
             "{query:?}: {steps:?}"
+        );
+    }
+}
+
+/// One letter that is not in the newest mail: the search index finds it in the oldest.
+#[test]
+fn a_short_word_is_found_below_the_newest_threads() {
+    let mut f = fixture();
+    let count = crate::peek::THREADS as i64 + 60;
+    for i in 0..count {
+        let mut m = message(f.account, &format!("m{i}"));
+        m.subject = "Plan".into();
+        m.date = i;
+        f.add_with(&m, if i == 3 { "A Quiet day" } else { "A day" });
+    }
+    let query = query::parse_search("q").unwrap();
+    let found = f.rows(&query);
+    assert_eq!(found.iter().map(|r| r.date).collect::<Vec<_>>(), [3]);
+    assert_eq!(f.store.count(&query).unwrap().threads, 1);
+}
+
+/// A phrase is in one text: the end of the subject and the start of the sender are not one.
+#[test]
+fn a_short_word_after_a_sign_keeps_its_phrase() {
+    let mut f = fixture();
+    let mut m = message(f.account, "m");
+    m.subject = "Meet at noon".into();
+    m.from = person("Lina", "lina@example.com");
+    f.add_with(&m, "See you");
+    let found = |input: &str| f.rows(&query::parse_search(input).unwrap()).len();
+    assert_eq!(found("at-n"), 1);
+    assert_eq!(found("lina@e"), 1);
+    assert_eq!(found("noon-l"), 0);
+    assert_eq!(found("at-e"), 0);
+}
+
+/// FTS5 joins the lists of all the words with a prefix each time it opens a query for it: 0.2 s
+/// for one letter in a large mailbox. So a full page of a short prefix opens none, and a longer
+/// prefix is never looked up again for each Message.
+#[test]
+fn a_prefix_does_not_open_the_search_index_for_each_message() {
+    let mut f = fixture();
+    for i in 0..60 {
+        let mut m = message(f.account, &format!("m{i}"));
+        m.date = i;
+        m.folders = vec![f.inbox];
+        f.add_with(&m, "Change of plan");
+    }
+    let page = Page {
+        before: None,
+        limit: 50,
+    };
+    let opened = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&opened);
+    f.store
+        .conn
+        .authorizer(Some(move |context: AuthContext<'_>| {
+            if let AuthAction::Read { table_name, .. } = context.action {
+                seen.fetch_or(table_name == "message_fts", Ordering::Relaxed);
+            }
+            Authorization::Allow
+        }))
+        .unwrap();
+    for input in ["c", "ch", "in:inbox c"] {
+        let query = query::parse_search(input).unwrap();
+        let rows = f.store.threads(&query, page).unwrap();
+        assert_eq!(rows.len(), 50, "{input}");
+        assert!(!opened.load(Ordering::Relaxed), "{input}");
+    }
+    let query = query::parse_search("cha").unwrap();
+    assert_eq!(f.store.threads(&query, page).unwrap().len(), 50);
+    assert!(opened.load(Ordering::Relaxed));
+
+    for scan_probes in [false, true] {
+        let mut plan = Plan::new(&f.store.conn, &query, page).unwrap();
+        for test in &mut plan.tests {
+            test.scan_probes = scan_probes;
+        }
+        let sql = format!("EXPLAIN QUERY PLAN {}", plan.scan_sql());
+        let mut stmt = f.store.conn.prepare(&sql).unwrap();
+        let steps: Vec<String> = stmt
+            .query_map(rusqlite::params_from_iter(&plan.params), |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(!steps.iter().any(|s| s.contains("CORRELATED")), "{steps:?}");
+        assert!(
+            steps.iter().any(|s| s.contains("LIST SUBQUERY")),
+            "{steps:?}"
         );
     }
 }

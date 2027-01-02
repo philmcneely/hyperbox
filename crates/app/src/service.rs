@@ -125,6 +125,8 @@ pub struct Service {
     pub undo_log: undo_log::UndoLog,
     /// The app's read connections (real mode); `None` in the demo, whose store is in memory.
     reads: Option<Arc<Reads>>,
+    /// Held by the one [`Service::search_read`] that runs.
+    searches: Arc<tokio::sync::Mutex<()>>,
     accounts: tokio::sync::watch::Sender<HashMap<AccountId, Account>>,
     account_changes: tokio::sync::Mutex<()>,
     /// The keyring, for real Accounts; `None` in demo mode.
@@ -314,6 +316,7 @@ impl Service {
             changes: Default::default(),
             undo_log: Default::default(),
             reads: parts.reads,
+            searches: Default::default(),
             accounts: tokio::sync::watch::Sender::new(parts.accounts),
             account_changes: Default::default(),
             secrets: parts.secrets,
@@ -965,6 +968,22 @@ impl Service {
             Some(reads) => Arc::clone(reads).list(move |store| f(store)).await,
             None => self.engine.read(f).await,
         }
+    }
+
+    /// Reads everything that a search matches: seconds in a large mailbox that is not in the
+    /// system's file cache. One at a time and on a shared connection, so the list, the next
+    /// search and the reader never wait for it.
+    pub async fn search_read<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&dyn Store) -> Result<R> + Send + 'static,
+    ) -> Result<R> {
+        let one = Arc::clone(&self.searches).lock_owned().await;
+        self.read(move |store| {
+            // The read itself holds it: a dropped future does not stop a read that runs.
+            let _one = one;
+            f(store)
+        })
+        .await
     }
 
     /// An app query that is not in the `Store` contract, on the read pool. `None` in the demo:
@@ -1654,6 +1673,7 @@ pub(crate) mod tests {
             changes: Default::default(),
             undo_log: Default::default(),
             reads: parts.reads,
+            searches: Default::default(),
             accounts: tokio::sync::watch::Sender::new(parts.accounts),
             account_changes: Default::default(),
             secrets: parts.secrets,
@@ -1663,6 +1683,46 @@ pub(crate) mod tests {
             calendar_epoch: Default::default(),
             now: None,
         }
+    }
+
+    /// Everything that a search matches is read one search at a time, also after the person types
+    /// on. The list and the other reads do not wait for it, and a stopped search never reads.
+    #[test]
+    fn one_whole_search_runs_at_a_time_and_holds_no_other_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = Arc::new(real_service(dir.path(), Arc::new(MemorySecrets::new())));
+        let (started, runs) = std::sync::mpsc::channel();
+        let search = |name: &'static str, wait: Option<std::sync::mpsc::Receiver<()>>| {
+            let (on, started) = (Arc::clone(&service), started.clone());
+            service.runtime.spawn(async move {
+                on.search_read(move |_| {
+                    started.send(name).unwrap();
+                    if let Some(wait) = wait {
+                        wait.recv().unwrap();
+                    }
+                    Ok(())
+                })
+                .await
+            })
+        };
+        let (end, wait) = std::sync::mpsc::channel();
+        let first = search("first", Some(wait));
+        assert_eq!(runs.recv().unwrap(), "first");
+        // The person types on: the first read still holds its connection.
+        first.abort();
+        let second = search("second", None);
+        service.runtime.block_on(async {
+            service.list_read(|store| store.accounts()).await.unwrap();
+            service.read(|store| store.accounts()).await.unwrap();
+        });
+        assert!(runs.try_recv().is_err());
+        second.abort();
+        assert!(service.runtime.block_on(second).unwrap_err().is_cancelled());
+        let third = search("third", None);
+        end.send(()).unwrap();
+        service.runtime.block_on(third).unwrap().unwrap();
+        assert_eq!(runs.try_iter().collect::<Vec<_>>(), ["third"]);
+        service.runtime.block_on(service.engine.shutdown());
     }
 
     /// The worst stop while adding: the Account is saved but its password never reached the

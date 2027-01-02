@@ -1,6 +1,7 @@
-//! The store speed check: 100,000 Messages in a file database. Run it with
+//! The store speed checks: 100,000 and 200,000 Messages in a file database. Run them with
 //! `cargo test --release -p hyperbox-store --test speed -- --ignored --nocapture`.
 
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use hyperbox_core::contract::model::{
@@ -18,6 +19,8 @@ const VOCABULARY: usize = 5_000;
 /// Messages per `upsert_messages` call, as one sync page.
 const BATCH: usize = 500;
 const LIMIT: Duration = Duration::from_millis(20);
+/// The first page of a search for the start of a word.
+const TYPING_LIMIT: Duration = Duration::from_millis(200);
 /// The composer's people are read in the background after a sync.
 const CORRESPONDENTS_LIMIT: Duration = Duration::from_millis(500);
 
@@ -119,7 +122,7 @@ fn account(n: usize, gmail: bool) -> Account {
     }
 }
 
-fn fill(store: &mut SqliteStore) {
+fn fill(store: &mut SqliteStore, messages: usize) {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let people: Vec<Address> = (0..400)
         .map(|i| Address {
@@ -149,7 +152,7 @@ fn fill(store: &mut SqliteStore) {
     let mut made = 0;
     let mut thread_no = 0;
     let mut batch = Vec::with_capacity(BATCH);
-    while made < MESSAGES {
+    while made < messages {
         thread_no += 1;
         let (account, gmail, folders) = &accounts[rng.below(accounts.len())];
         let size = 1 + rng.below(4) + rng.below(3);
@@ -157,7 +160,7 @@ fn fill(store: &mut SqliteStore) {
         let subject = words(&mut rng, count);
         let mut date = start + rng.below(5 * 365 * 86_400) as i64;
         let mut references: Vec<String> = Vec::new();
-        for _ in 0..size.min(MESSAGES - made) {
+        for _ in 0..size.min(messages - made) {
             made += 1;
             let message_id = format!("m{made}@example.com");
             let inbox = rng.chance(25);
@@ -231,6 +234,23 @@ fn fill(store: &mut SqliteStore) {
     store.upsert_messages(&batch).unwrap();
 }
 
+/// The path of a database with `messages` Messages, in `dir`. `HYPERBOX_SPEED_DB` names a folder
+/// that keeps the databases between runs: each is filled only when it is not there.
+fn filled(dir: &Path, messages: usize) -> PathBuf {
+    let dir = std::env::var_os("HYPERBOX_SPEED_DB").map_or_else(|| dir.to_path_buf(), Into::into);
+    let path = dir.join(format!("{messages}.db"));
+    if !path.exists() {
+        let t = Instant::now();
+        fill(&mut SqliteStore::open(&path).unwrap(), messages);
+        println!(
+            "fill: {messages} Messages in batches of {BATCH} in {:.1} s ({:.0} a second)",
+            t.elapsed().as_secs_f64(),
+            messages as f64 / t.elapsed().as_secs_f64()
+        );
+    }
+    path
+}
+
 const FIRST_PAGE: Page = Page {
     before: None,
     limit: 50,
@@ -264,18 +284,7 @@ fn page_after(store: &SqliteStore, query: &Query, pages: usize) -> Page {
 #[ignore = "slow: builds a database of 100,000 Messages"]
 fn first_page_and_search_with_100k_messages() {
     let dir = tempfile::tempdir().unwrap();
-    // HYPERBOX_SPEED_DB keeps the database between runs: it is filled only when it is not there.
-    let path = std::env::var_os("HYPERBOX_SPEED_DB")
-        .map_or_else(|| dir.path().join("mail.db"), Into::into);
-    if !path.exists() {
-        let t = Instant::now();
-        fill(&mut SqliteStore::open(&path).unwrap());
-        println!(
-            "fill: {MESSAGES} Messages in batches of {BATCH} in {:.1} s ({:.0} a second)",
-            t.elapsed().as_secs_f64(),
-            MESSAGES as f64 / t.elapsed().as_secs_f64()
-        );
-    }
+    let path = filled(dir.path(), MESSAGES);
 
     // A new connection: SQLite's page cache is empty, so the first run of the first query reads
     // from the file.
@@ -334,6 +343,66 @@ fn first_page_and_search_with_100k_messages() {
         assert!(
             first.max(median) < CORRESPONDENTS_LIMIT,
             "correspondents took {first:?} / {median:?}"
+        );
+    }
+}
+
+/// The first page of a search while the person types. One letter starts a word in almost every
+/// Message, and FTS5 joins the lists of all those words before its first row.
+#[test]
+#[ignore = "slow: builds a database of 200,000 Messages"]
+fn search_as_you_type_with_200k_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(filled(dir.path(), 200_000)).unwrap();
+    let common = word(3);
+    let folder_filter = format!("in:travel from:{} s", word(40));
+    let inputs = [
+        "s",
+        "su",
+        &word(5),
+        &common,
+        &format!("{common} "),
+        "in:inbox s",
+        "in:travel su",
+        "is:unread s",
+        "has:attachment s",
+        "before:2020-10-20 s",
+        &folder_filter,
+        "q",
+        "nothinglikethis",
+    ];
+    let mut worst = Duration::ZERO;
+    for input in inputs {
+        let everywhere = query::parse_search(input).unwrap();
+        let one_account = everywhere.clone().and(query::Term::Account(AccountId(2)));
+        for (scope, q) in [("", everywhere), ("one account", one_account)] {
+            let (first, median, rows) = time(&store, &q, FIRST_PAGE);
+            let t = Instant::now();
+            let ids = store.search_ids(&q).unwrap();
+            let all = t.elapsed();
+            println!(
+                "{input:<24} {scope:<12} first {first:>9.2?}  median {median:>9.2?}  \
+                 rows {rows}  all {} in {all:.2?}",
+                ids.len()
+            );
+            worst = worst.max(first);
+            // The first two pages are the start of everything that matches.
+            let mut listed = Vec::new();
+            let mut page = FIRST_PAGE;
+            for _ in 0..2 {
+                let rows = store.threads(&q, page).unwrap();
+                let Some(last) = rows.last() else { break };
+                page.before = Some((last.date, last.id));
+                listed.extend(rows.iter().map(|r| r.id));
+            }
+            assert_eq!(listed, ids[..ids.len().min(listed.len())], "{input}");
+            assert_eq!(listed.len(), ids.len().min(100), "{input}");
+        }
+    }
+    if !cfg!(debug_assertions) {
+        assert!(
+            worst < TYPING_LIMIT,
+            "slowest first page {worst:?} is over {TYPING_LIMIT:?}"
         );
     }
 }

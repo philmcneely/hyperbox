@@ -9,6 +9,7 @@ use rusqlite::Connection;
 use rusqlite::types::Value;
 
 use crate::codec::{Json, role};
+use crate::peek::{self, Peek};
 use crate::{Db, folders, text};
 
 const ROW: &str = "SELECT t.id, t.account, t.subject, t.senders, t.snippet, t.date, t.count,
@@ -31,7 +32,16 @@ const DENSE: i64 = 20_000;
 ///    a common word), so it tests at most a window of Threads.
 /// 2. Collect: find all matching Messages from the indexes, then sort their Threads. Fast when
 ///    few Messages match: a rare word, or when the scan window does not fill the page.
+///
+/// A query with a short prefix first reads the text of the newest Threads ([`Peek`]). When that
+/// does not fill the page, it goes to the collect plan, which opens the prefix once.
 pub fn threads(conn: &Connection, query: &Query, page: Page) -> Result<Vec<ThreadRow>> {
+    if let Some(peek) = Peek::new(query) {
+        return match peek.threads(conn, page)? {
+            Some(rows) => Ok(rows),
+            None => Plan::new(conn, query, page)?.collect(conn),
+        };
+    }
     let mut plan = Plan::new(conn, query, page)?;
     if plan.tests.is_empty() {
         return plan.all(conn);
@@ -117,6 +127,12 @@ pub fn matching_ids(conn: &Connection, query: &Query, ids: &[ThreadId]) -> Resul
     if ids.is_empty() {
         return Ok(Vec::new());
     }
+    if let Some(peek) = Peek::new(query)
+        && ids.len() <= peek::THREADS
+    {
+        let found: Vec<ThreadId> = peek.matching(conn, ids)?.into_iter().collect();
+        return matching_ids(conn, &Query::default(), &found);
+    }
     let mut plan = Plan::new(
         conn,
         query,
@@ -127,11 +143,10 @@ pub fn matching_ids(conn: &Connection, query: &Query, ids: &[ThreadId]) -> Resul
     )?;
     let subset = plan.params.len() + 1;
     plan.params.push(Value::Text(crate::codec::json(ids)?));
-    let predicates = if plan.tests.is_empty() {
-        String::new()
-    } else {
-        let filter = join(plan.tests.iter().map(|t| t.probe.as_str()));
-        format!("AND EXISTS (SELECT 1 FROM messages m WHERE m.thread=t.id AND {filter})")
+    let probes = plan.probes();
+    let predicates = match probes.is_empty() {
+        true => String::new(),
+        false => format!("AND EXISTS (SELECT 1 FROM messages m WHERE m.thread=t.id {probes})"),
     };
     let sql = format!(
         "SELECT t.id FROM threads t WHERE t.id IN (SELECT value FROM json_each(?{subset})) {predicates} {NEWEST_FIRST}"
@@ -189,6 +204,15 @@ impl Plan {
             params,
             limit: page.limit as usize,
         })
+    }
+
+    /// The tests that look up one Message `m`, each after an `AND`.
+    pub(crate) fn probes(&self) -> String {
+        self.tests
+            .iter()
+            .map(|t| format!("AND {}", t.probe))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     fn all(&self, conn: &Connection) -> Result<Vec<ThreadRow>> {
@@ -273,6 +297,9 @@ pub(crate) struct Test {
 const FTS_PROBE: &str =
     "EXISTS (SELECT 1 FROM message_fts WHERE message_fts MATCH ? AND rowid = m.id)";
 const FTS_SET: &str = "m.id IN (SELECT rowid FROM message_fts WHERE message_fts MATCH ?)";
+/// The probe of a prefix: FTS5 joins the lists of all its words again for each lookup, so the
+/// matches are read once. The `+` keeps the planner from starting at them.
+const PREFIX_PROBE: &str = "+m.id IN (SELECT rowid FROM message_fts WHERE message_fts MATCH ?)";
 const FOLDER_PROBE: &str = "EXISTS (SELECT 1 FROM message_folders mf JOIN folders f \
     ON f.id = mf.folder WHERE mf.message = m.id AND {folder}{not_deleted})";
 const FOLDER_SET: &str = "m.id IN (SELECT mf.message FROM message_folders mf JOIN folders f \
@@ -322,9 +349,13 @@ impl Forms {
     }
 
     fn text(column: Option<&str>, value: &str) -> Self {
-        match text::phrase(column, value) {
+        Self::full_text(text::phrase(column, value), FTS_PROBE)
+    }
+
+    fn full_text(query: Option<String>, probe: &str) -> Self {
+        match query {
             Some(q) => Forms {
-                probe: FTS_PROBE.into(),
+                probe: probe.into(),
                 set: FTS_SET.into(),
                 value: Some(Value::Text(q)),
                 full_text: true,
@@ -339,13 +370,7 @@ impl Test {
     /// The clause's value goes to the end of `params`.
     fn new(conn: &Connection, clause: &Clause, params: &mut Vec<Value>) -> Result<Self> {
         let forms = match &clause.term {
-            Term::TextPrefix(v) => {
-                let mut form = Forms::text(None, v);
-                if let Some(Value::Text(phrase)) = &mut form.value {
-                    phrase.push('*');
-                }
-                form
-            }
+            Term::TextPrefix(v) => Forms::full_text(text::prefix(v), PREFIX_PROBE),
             Term::Text(v) => Forms::text(None, v),
             Term::From(v) => Forms::text(Some("sender"), v),
             Term::To(v) => Forms::text(Some("recipients"), v),

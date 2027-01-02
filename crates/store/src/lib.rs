@@ -13,6 +13,7 @@ mod files;
 mod folders;
 mod ids;
 mod messages;
+mod peek;
 mod schema;
 mod search;
 mod text;

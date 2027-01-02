@@ -268,7 +268,7 @@ impl qobject::ThreadListModel {
         s.spawn(async move {
             let local = tokio::select! {
                 _ = cancelled.changed() => return,
-                result = s.read(move |store| store.search_ids(&view.query(store)?)) => result,
+                result = s.search_read(move |store| store.search_ids(&view.query(store)?)) => result,
             };
             let _ = qt.queue(move |mut model| {
                 if model.generation != generation {
