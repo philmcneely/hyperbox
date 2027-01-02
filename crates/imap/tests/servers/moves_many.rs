@@ -228,6 +228,34 @@ async fn a_cut_and_a_restart_leave_each_email_in_one_place() {
     }
 }
 
+/// The person deletes the emails before the next try of the move. The copy that the cut left in the
+/// archive goes too.
+#[tokio::test]
+async fn a_trash_after_a_cut_move_takes_each_copy() {
+    for (capabilities, steps) in STEPS {
+        for &step in steps {
+            let world = inbox(capabilities, 30).await;
+            let source = world.source();
+            sync_all(&source, None, 100).await;
+            world.imap.lock().cut_next(step, 0);
+            let moves: Vec<Action> = (1..=30).map(archive).collect();
+            let results = bulk(&source, &moves).await;
+            // The next action on a move that has an end names the new id.
+            let open = (1..=30).zip(&results).filter(|(_, result)| result.is_err());
+            let open: Vec<u32> = open.map(|(uid, _)| uid).collect();
+            let trashes: Vec<Action> = open.iter().copied().map(trash).collect();
+            finish(&source, &trashes).await;
+            let place = |uid| match open.contains(&uid) {
+                true => "Trash",
+                false => "Archive",
+            };
+            let expected = (1..=30).map(|uid| (original(uid), vec![place(uid).to_owned()]));
+            let expected: BTreeMap<_, _> = expected.collect();
+            assert_eq!(places(&world), expected, "{capabilities:?} {step}");
+        }
+    }
+}
+
 /// Two cuts in a row, at each pair of steps.
 #[tokio::test]
 async fn a_second_cut_in_the_second_try_changes_nothing() {

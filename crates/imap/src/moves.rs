@@ -189,6 +189,13 @@ impl Recent {
     pub(crate) fn trusts(&self, remote_id: &str) -> bool {
         self.complete && !self.copied.contains(remote_id) && !self.fresh.contains(remote_id)
     }
+
+    /// A move without an end can have left a copy of the Message in a mailbox that is not one of
+    /// `targets`.
+    fn cut_to_another(&self, remote_id: &str, targets: &[&str]) -> bool {
+        let cut = self.cut.get(remote_id);
+        cut.is_some_and(|(_, to)| !targets.contains(&to.as_str()))
+    }
 }
 
 /// What a move asks, the same for each Message of a group.
@@ -888,7 +895,9 @@ impl<'a> Group<'a> {
             }
             // A state from before the move can name a copy that is gone since. That is safe only
             // for a copy that goes: a new mailbox must not wait for it.
-            let safe = mail.has_one_place() && (mail.leaves || mail.landed);
+            let safe = mail.has_one_place()
+                && (mail.leaves || mail.landed)
+                && !known.recent.cut_to_another(mail.remote_id, &mail.targets);
             let copies = (safe && !session.search_refused(SearchForm::Header))
                 .then(|| known.complete(mail.remote_id))
                 .flatten();

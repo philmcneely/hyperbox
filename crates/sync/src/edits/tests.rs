@@ -186,7 +186,11 @@ fn a_large_change_queues_the_jobs_of_the_single_changes() {
                 many.restart();
             }
             while many.s.queue.publish_edits(5).unwrap() {}
-            for message in single.messages.clone() {
+            for (n, message) in single.messages.clone().into_iter().enumerate() {
+                if restarts && n == 5 {
+                    // At the same place: a move from before a start merges with nothing.
+                    single.restart();
+                }
                 local::set_flags(&mut single.s, message.id, changes).unwrap();
             }
             for table in ["actions", "action_bases", "action_edits"] {

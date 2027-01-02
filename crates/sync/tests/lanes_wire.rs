@@ -23,16 +23,23 @@ use hyperbox_core::contract::model::{
 };
 use hyperbox_core::contract::query::parse_search;
 use hyperbox_core::contract::session::Session;
-use hyperbox_core::contract::source::{MailSource, MailSubmission};
-use hyperbox_core::contract::{Error, Result};
+use hyperbox_core::contract::source::{MailSource, MailSubmission, SyncCursor};
+use hyperbox_core::contract::{BoxFuture, Error, Result};
+use hyperbox_core::new_folder::Change;
 use hyperbox_graph::{Graph, GraphMail, MailboxLimit};
-use hyperbox_imap::ImapLimits;
+use hyperbox_imap::{ImapLimits, ImapSource, new_cursor, new_ids};
 use hyperbox_jmap::{Jmap, SignIn};
-use hyperbox_sync::{AccountState, DEFAULT_POLL, DEFAULT_UNDO_WINDOW, Engine, Event, FolderChange};
+use hyperbox_sync::{
+    AccountState, DEFAULT_POLL, DEFAULT_UNDO_WINDOW, Engine, Event, FolderChange, FolderPaths,
+    IdPair,
+};
 use rusqlite::Connection;
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::time::sleep;
+
+#[path = "lanes_wire/last_action.rs"]
+mod last_action;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -201,10 +208,40 @@ impl Server {
                     commands: None,
                 };
                 let source = source(settings, password(PASSWORD), tls);
-                let source = source.with_limits(&account(kind).semantics, no_limits);
-                (Arc::new(source), t.fake.clone())
+                let source = Arc::new(source.with_limits(&account(kind).semantics, no_limits));
+                let paths = ImapPaths(source.clone());
+                t.engine
+                    .set_folder_paths(move |_| Some(Arc::new(paths.clone())));
+                (source, t.fake.clone())
             }
         }
+    }
+}
+
+/// As the app gives it to the engine (`hyperbox-backends`).
+#[derive(Clone)]
+struct ImapPaths(Arc<ImapSource>);
+
+impl FolderPaths for ImapPaths {
+    fn moved<'a>(
+        &'a self,
+        stored: &'a [String],
+        folder: &'a str,
+        change: Change<'a>,
+    ) -> BoxFuture<'a, Result<Vec<IdPair>>> {
+        Box::pin(self.0.moved_folders(stored, folder, change))
+    }
+
+    fn messages(&self, messages: &[String], folders: &[IdPair]) -> Vec<IdPair> {
+        new_ids(messages.iter().map(String::as_str), folders)
+    }
+
+    fn cursor(&self, cursor: SyncCursor, folders: &[IdPair]) -> SyncCursor {
+        new_cursor(&cursor, folders).unwrap_or(cursor)
+    }
+
+    fn saved<'a>(&'a self, folders: &'a [IdPair]) -> BoxFuture<'a, ()> {
+        Box::pin(self.0.rename_known(folders))
     }
 }
 
@@ -881,13 +918,15 @@ fn another_device(server: &FakeImap, random: &mut fastrand::Rng) {
 /// a move leaves such a copy, and the app does not show it.
 fn expunge_marked(server: &Server) {
     let Server::Imap(server, _) = server else {
-        unreachable!()
+        return;
     };
     let mut server = server.lock();
-    for path in ["INBOX", TRAVEL, TRASH] {
-        for uid in server.uids(path) {
-            if server.flags_of(path, uid).iter().any(|f| f == "\\Deleted") {
-                server.expunge(path, uid);
+    let paths: Vec<String> = server.mailboxes.iter().map(|m| m.path.clone()).collect();
+    for path in paths {
+        for uid in server.uids(&path) {
+            let flags = server.flags_of(&path, uid);
+            if flags.iter().any(|f| f == "\\Deleted") {
+                server.expunge(&path, uid);
             }
         }
     }

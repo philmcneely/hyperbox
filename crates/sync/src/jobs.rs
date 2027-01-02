@@ -7,7 +7,9 @@
 //! - move + trash: only the trash (flag jobs stay in front);
 //! - flags after a move or trash: done before them, while the old `remote_id` is still good;
 //! - a permanent delete merges with nothing: it waits for the jobs in front of it, and no later
-//!   job goes ahead of it.
+//!   job goes ahead of it;
+//! - a move from before a stop of the loop or of Hyperbox stays as it is, in its place: the server
+//!   can have done it, and only the move itself says where the Message is ([`fixed_moves`]).
 //!
 //! An IMAP move can give the Message a new `remote_id`. When the source says which, the later
 //! jobs take it ([`Queue::rename`]). When it cannot (no COPYUID), they are held
@@ -271,8 +273,9 @@ impl Queue {
             .collect::<rusqlite::Result<_>>()
             .db()?;
         cut.retain(|(id, _)| !self.taken.contains_key(id));
+        let ids: Vec<i64> = cut.iter().map(|(id, _)| *id).collect();
+        self.may_be_done(&ids)?;
         if cut.len() > 1 {
-            let ids: Vec<i64> = cut.iter().map(|(id, _)| *id).collect();
             let next_at = now_ms + wait_after(1).as_millis() as i64;
             self.retry_jobs(&ids, next_at, error)?;
             return Ok(0);
@@ -424,6 +427,15 @@ impl Queue {
                  WHERE id IN (SELECT value FROM json_each(?))",
                 params![next_at_ms, kind, text, json(&ids)?],
             )
+            .db()
+            .map(drop)
+    }
+
+    fn may_be_done(&self, ids: &[i64]) -> Result<()> {
+        self.conn
+            .prepare_cached("INSERT OR IGNORE INTO temp.may_be_done SELECT value FROM json_each(?)")
+            .db()?
+            .execute([json(&ids)?])
             .db()
             .map(drop)
     }
@@ -850,6 +862,32 @@ pub fn message_actions(
         .collect())
 }
 
+/// The jobs that the server can have done while nobody heard the answer ([`fixed_moves`]). In
+/// memory, with the connection: [`Queue::open`] adds every job of the file.
+pub(crate) const MAY_BE_DONE: &str = "CREATE TEMP TABLE may_be_done (id INTEGER PRIMARY KEY);";
+
+/// For a source that is gone, and with it what it knew of a move without an answer.
+pub(crate) fn all_may_be_done(conn: &Connection) -> Result<()> {
+    conn.execute_batch("INSERT OR IGNORE INTO temp.may_be_done SELECT id FROM actions")
+        .db()
+}
+
+/// The jobs of a Message whose move goes out again as it is. Then the source or the next sync
+/// finds the Message in the destination. A merged move has another destination, and nobody looks in
+/// the first one. A move that the server failed for good is not fixed: a new action has to replace
+/// it.
+fn fixed_moves(conn: &Connection, account: AccountId, remote_id: &str) -> Result<HashSet<i64>> {
+    conn.prepare_cached(
+        "SELECT id FROM actions WHERE account = ? AND remote_id = ? AND state <> 'failed'
+         AND id IN (SELECT id FROM temp.may_be_done)",
+    )
+    .db()?
+    .query_map(params![account.0, remote_id], |r| r.get(0))
+    .db()?
+    .collect::<rusqlite::Result<_>>()
+    .db()
+}
+
 /// Adds the action for one Message, merged with the Message's unsent jobs (module doc). A job of a
 /// large change that merges with a small one still counts for the large one, and with another large
 /// one for the newer.
@@ -870,6 +908,7 @@ pub fn add_action(
     } else {
         "queued"
     };
+    let fixed = fixed_moves(conn, account, &target.remote_id)?;
     // A new action on the Message is the person's retry of its waiting and failed jobs: they
     // merge with it as unsent jobs, and start their count again. (The merge below also moves
     // jobs from row to row, so a count could not stay with its job.)
@@ -888,8 +927,13 @@ pub fn add_action(
             _ => None,
         })
         .collect();
-    let is_delete = |(_, action): &(i64, Action)| matches!(action, Action::Delete { .. });
-    if let Some(last) = unsent.iter().rposition(is_delete) {
+    // No later job goes ahead of these, and the jobs in front of them keep their place too.
+    let stays = |(id, action): &(i64, Action)| match action {
+        Action::Delete { .. } => true,
+        Action::Move { .. } => fixed.contains(id),
+        Action::SetFlags { .. } | Action::Trash { .. } => false,
+    };
+    if let Some(last) = unsent.iter().rposition(stays) {
         unsent.drain(..=last);
     }
     let add = |action: Action| {
@@ -1380,6 +1424,64 @@ mod tests {
             drain(&mut q),
             vec![mv("m1", &[], &["INBOX"]), mv("m1", &["INBOX"], &[])]
         );
+    }
+
+    #[test]
+    fn a_move_from_before_a_restart_goes_out_before_the_next_action() {
+        let trash = Action::Trash {
+            remote_id: "m1".into(),
+        };
+        for next in [trash, mv("m1", &["Done"], &["Travel"])] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("q.sqlite3");
+            let mut q = Queue::open(&path).unwrap();
+            let first = mv("m1", &["Travel"], &["INBOX"]);
+            push(&mut q, "m1", first.clone());
+            q.claim_job(A, 0).unwrap().unwrap();
+            // Twice: the first new run can end before it sends anything.
+            drop(q);
+            drop(Queue::open(&path).unwrap());
+            let mut q = Queue::open(&path).unwrap();
+            push(&mut q, "m1", next.clone());
+            push(&mut q, "m2", mv("m2", &["Travel"], &["INBOX"]));
+            push(&mut q, "m2", mv("m2", &["INBOX"], &["Travel"]));
+            assert_eq!(drain(&mut q), vec![first, next], "a new move still merges");
+        }
+    }
+
+    #[test]
+    fn no_job_goes_around_a_move_from_before_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("q.sqlite3");
+        let mut q = Queue::open(&path).unwrap();
+        let trash = Action::Trash {
+            remote_id: "m1".into(),
+        };
+        let back = mv("m1", &["INBOX"], &["Trash"]);
+        push(&mut q, "m1", trash.clone());
+        push(&mut q, "m1", back.clone());
+        drop(q);
+        let mut q = Queue::open(&path).unwrap();
+        push(&mut q, "m1", seen("m1"));
+        assert_eq!(drain(&mut q), vec![trash, back, seen("m1")]);
+    }
+
+    #[test]
+    fn an_action_replaces_a_move_that_failed_before_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("q.sqlite3");
+        let mut q = Queue::open(&path).unwrap();
+        push(&mut q, "m1", mv("m1", &["Travel"], &["INBOX"]));
+        (q.conn)
+            .execute_batch("UPDATE actions SET state = 'failed'")
+            .unwrap();
+        drop(q);
+        let mut q = Queue::open(&path).unwrap();
+        let trash = Action::Trash {
+            remote_id: "m1".into(),
+        };
+        push(&mut q, "m1", trash.clone());
+        assert_eq!(drain(&mut q), vec![trash]);
     }
 
     #[test]
