@@ -63,6 +63,7 @@ fn main() {
             .cpp_files(["cpp/keylabel.h", "cpp/keylabel.cpp"])
             .cpp_files(["cpp/relativetime.h", "cpp/relativetime.cpp"])
             .cpp_files(["cpp/richtextformatter.h", "cpp/richtextformatter.cpp"])
+            .cpp_files(["cpp/scrimguard.h", "cpp/scrimguard.cpp"])
             .cpp_files(["cpp/wheelsource.h", "cpp/wheelsource.cpp"])
             .cpp_files(["cpp/windowcorners.h", "cpp/windowcorners.cpp"])
             .cpp_files(["cpp/windowexposure.h", "cpp/windowexposure.cpp"])
