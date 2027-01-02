@@ -607,9 +607,12 @@ impl Service {
             return Err(Error::Invalid("This account is already removed.".into()));
         };
         let grants = self.google_grants(&account).await;
-        self.revoke_fastmail_grant(&account).await;
+        let fastmail = self.saved_fastmail_grant(&account).await;
         self.engine.remove_account(id).await?;
         self.revoke_google_grants(grants);
+        if let Some((oauth, token)) = fastmail {
+            self.revoke_fastmail_grant(oauth, token);
+        }
         self.accounts.send_modify(|map| {
             map.remove(&id);
         });

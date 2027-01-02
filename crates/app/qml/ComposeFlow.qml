@@ -784,6 +784,8 @@ Item {
         if (!state?.signature) return
         const kept = state.signature
         const draftId = state.draftId
+        // The focus of the block that goes is the text's.
+        if (formOf(x).signatureItem?.focusInside) editorOf(x).forceActiveFocus(Qt.OtherFocusReason)
         setState(x, Object.assign({}, fieldsOf(x, false), { signature: null, signatureOff: true }))
         writerOf(x).edit()
         showToast({ message: qsTr("Signature removed"), action: qsTr("Undo"), undo: true }, () => {

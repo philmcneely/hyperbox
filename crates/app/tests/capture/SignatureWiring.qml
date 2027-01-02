@@ -13,8 +13,8 @@ import "../../../ui/tests/support"
 //   TMPDIR=<scratch> QML_XHR_ALLOW_FILE_READ=1 hyperbox-capture file://$PWD/crates/app/tests/capture/SignatureWiring.qml <dir>/<state>-dark-1280x800.png 1280 800
 // state: settings | settings-none (the sent mail has a signature) | settings-none-empty (the
 // account page beside the Settings list, as the artboard) | compose | compose-hover (keyboard
-// focus shows the bar as hover does) | compose-reply (the demo mail, in their own 760 × 620
-// window).
+// focus shows the bar as hover does) | compose-all (Select all covers the block) | compose-reply
+// (the demo mail, in their own 760 × 620 window).
 Item {
     id: test
     readonly property bool busy: true
@@ -202,6 +202,12 @@ Item {
           }, then: () => {
               const w = test.flow.windows[0]
               if (test.state === "compose-hover") w.form.signatureItem.forceActiveFocus(Qt.TabFocusReason)
+              if (test.state === "compose-all") {
+                  const body = w.form.bodyEditor
+                  body.forceActiveFocus()
+                  body.selectAll()
+                  body.blockSelected = true
+              }
               test.target = w.contentItem
               test.mark = Date.now()
           } },

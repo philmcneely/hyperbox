@@ -199,13 +199,24 @@ impl Message {
     }
 
     /// The fields of `internetMessageHeaders` that the JSON fields do not give and the engine
-    /// reads, at most [`MAX_COPIED`].
+    /// reads, at most [`MAX_COPIED`]. Copies at most one non-empty `Received` header so long
+    /// delivery chains cannot exhaust `MAX_COPIED` and starve threading, list, or draft headers.
     fn copied(&self) -> impl Iterator<Item = (&str, String)> {
+        let mut saw_received = false;
         self.internet_message_headers
             .iter()
             .flatten()
             .filter_map(|h| Some((h.name.as_deref()?.trim(), h.value.as_deref()?)))
-            .filter(|(name, _)| copied_name(name))
+            .filter(move |(name, value)| {
+                if name.eq_ignore_ascii_case("Received") {
+                    if saw_received || value.chars().all(|c| c.is_control() || c.is_whitespace()) {
+                        return false;
+                    }
+                    saw_received = true;
+                    return true;
+                }
+                copied_name(name)
+            })
             .take(MAX_COPIED)
             .map(|(name, value)| {
                 if name.eq_ignore_ascii_case("References") {
@@ -225,6 +236,7 @@ fn copied_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
     token
         && (hyperbox_mime::automated_header(name)
+            || hyperbox_mime::draft_header(name)
             || name.eq_ignore_ascii_case("In-Reply-To")
             || name.eq_ignore_ascii_case("References"))
 }
@@ -542,12 +554,17 @@ mod tests {
         let m = with_headers(
             "news@example.com",
             json!([
+                { "name": "Received", "value": "   " },
                 { "name": "Received", "value": "from a by b" },
+                { "name": "Received", "value": "from c by d" },
                 { "name": "Subject", "value": "Another subject" },
                 { "name": "From", "value": "evil@example.com" },
                 { "name": "In-Reply-To", "value": "<p@example.com>" },
                 { "name": "References", "value": "<o@example.com> <p@example.com>" },
                 { "name": "Precedence", "value": "bulk" },
+                { "name": "X-Hyperbox-Draft-Revision", "value": "2" },
+                { "name": "X-Uniform-Type-Identifier", "value": "com.apple.mail-draft" },
+                { "name": "X-Mozilla-Draft-Info", "value": "internal/draft" },
                 { "value": "no name" },
                 { "name": "List-Id" },
                 {}
@@ -558,10 +575,51 @@ mod tests {
             headers,
             "From: \"Team\" <news@example.com>\r\n\
              Subject: News\r\n\
+             Received: from a by b\r\n\
              In-Reply-To: <p@example.com>\r\n\
              References: <o@example.com> <p@example.com>\r\n\
-             Precedence: bulk\r\n\r\n"
+             Precedence: bulk\r\n\
+             X-Hyperbox-Draft-Revision: 2\r\n\
+             X-Uniform-Type-Identifier: com.apple.mail-draft\r\n\
+             X-Mozilla-Draft-Info: internal/draft\r\n\r\n"
         );
+    }
+
+    #[test]
+    fn a_long_received_chain_keeps_one_received_and_blocks_draft_markers() {
+        let mut list: Vec<serde_json::Value> = (0..40)
+            .map(|n| json!({ "name": "Received", "value": format!("from hop-{n} by mx.example.com") }))
+            .collect();
+        list.extend([
+            json!({ "name": "In-Reply-To", "value": "<p@example.com>" }),
+            json!({ "name": "References", "value": "<o@example.com> <p@example.com>" }),
+            json!({ "name": "List-Id", "value": "<news.example.com>" }),
+            json!({ "name": "X-Hyperbox-Draft-Revision", "value": "2" }),
+            json!({ "name": "X-Uniform-Type-Identifier", "value": "com.apple.mail-draft" }),
+            json!({ "name": "X-Mozilla-Draft-Info", "value": "internal/draft" }),
+        ]);
+        let delivered = with_headers("me@example.com", json!(list)).summary(false);
+        let text = String::from_utf8(delivered.headers.clone()).unwrap();
+        assert_eq!(
+            text.lines().filter(|l| l.starts_with("Received: ")).count(),
+            1
+        );
+        assert!(text.contains("In-Reply-To: <p@example.com>\r\n"));
+        assert!(text.contains("References: <o@example.com> <p@example.com>\r\n"));
+        assert!(text.contains("List-Id: <news.example.com>\r\n"));
+        assert!(text.contains("X-Hyperbox-Draft-Revision: 2\r\n"));
+        assert!(hyperbox_mime::headers::has_received(&delivered.headers));
+        assert!(!hyperbox_mime::headers::has_draft_markers(
+            &delivered.headers
+        ));
+
+        let draft = with_headers(
+            "me@example.com",
+            json!([{ "name": "X-Uniform-Type-Identifier", "value": "com.apple.mail-draft" }]),
+        )
+        .summary(false);
+        assert!(!hyperbox_mime::headers::has_received(&draft.headers));
+        assert!(hyperbox_mime::headers::has_draft_markers(&draft.headers));
     }
 
     #[test]

@@ -1113,3 +1113,233 @@ fn a_discarded_draft_with_its_draft_label_is_not_in_drafts() {
     assert_eq!(listed.iter().map(|d| d.id).collect::<Vec<_>>(), [kept]);
     assert_eq!(db.draft_counts(&[]).unwrap(), [(account, 1)]);
 }
+
+#[test]
+fn a_draft_moving_to_trash_keeps_its_draft_flag_when_the_server_clears_it() {
+    use hyperbox_core::contract::store::Edit;
+
+    let mut db = SqliteStore::in_memory().unwrap();
+    let account = db.add_account(&imap_account(1)).unwrap();
+    let roles = [
+        folder("INBOX", "Inbox", Some(FolderRole::Inbox)),
+        folder("Sent", "Sent", Some(FolderRole::Sent)),
+        folder("Drafts", "Drafts", Some(FolderRole::Drafts)),
+        folder("Trash", "Trash", Some(FolderRole::Trash)),
+    ];
+    let set = db.set_folders(account, &roles).unwrap();
+    let (inbox, sent, drafts, trash) = (set[0].id, set[1].id, set[2].id, set[3].id);
+
+    // 1. Draft only in Drafts (flags.draft = false) moved to Trash via set_message_folders.
+    let mut only_folder = message(account, "only-folder");
+    only_folder.folders = vec![drafts];
+    only_folder.flags.draft = false;
+    db.upsert_message(&only_folder, &text("half written"))
+        .unwrap();
+    db.set_message_folders(account, "only-folder", &[trash])
+        .unwrap();
+    assert!(
+        db.message_state(account, "only-folder")
+            .unwrap()
+            .unwrap()
+            .0
+            .draft,
+        "leaving Drafts for Trash sets draft flag"
+    );
+
+    // 2. Server clears flags.draft on a trashed draft via set_flags and upsert.
+    db.set_flags(account, "only-folder", Flags::default())
+        .unwrap();
+    assert!(
+        db.message_state(account, "only-folder")
+            .unwrap()
+            .unwrap()
+            .0
+            .draft,
+        "set_flags keeps draft flag in Trash"
+    );
+    let mut cleared = only_folder.clone();
+    cleared.folders = vec![trash];
+    cleared.flags.draft = false;
+    db.upsert_message(&cleared, &text("half written")).unwrap();
+    assert!(
+        db.message_state(account, "only-folder")
+            .unwrap()
+            .unwrap()
+            .0
+            .draft,
+        "upsert keeps draft flag in Trash"
+    );
+
+    // 3. apply_edits moving Drafts -> Trash while clearing draft keeps draft = true,
+    //    and rolling back Trash -> Drafts with draft = false restores draft = false.
+    let mut edit_draft = message(account, "edit-draft");
+    edit_draft.folders = vec![drafts];
+    edit_draft.flags.draft = false;
+    db.upsert_message(&edit_draft, &text("draft")).unwrap();
+    db.apply_edits(
+        account,
+        &[Edit {
+            remote_id: "edit-draft".into(),
+            flags: Some(Flags::default()),
+            folders: Some(vec![trash]),
+        }],
+    )
+    .unwrap();
+    assert!(
+        db.message_state(account, "edit-draft")
+            .unwrap()
+            .unwrap()
+            .0
+            .draft
+    );
+    db.apply_edits(
+        account,
+        &[Edit {
+            remote_id: "edit-draft".into(),
+            flags: Some(Flags::default()),
+            folders: Some(vec![drafts]),
+        }],
+    )
+    .unwrap();
+    assert!(
+        !db.message_state(account, "edit-draft")
+            .unwrap()
+            .unwrap()
+            .0
+            .draft,
+        "rollback to Drafts restores original flags"
+    );
+
+    // 4. A draft that is SENT (moves to Sent, draft cleared) and later trashed is NOT a draft.
+    let mut sent_draft = message(account, "sent-draft");
+    sent_draft.folders = vec![drafts];
+    sent_draft.flags.draft = true;
+    db.upsert_message(&sent_draft, &text("actually sent"))
+        .unwrap();
+    db.set_message_folders(account, "sent-draft", &[sent])
+        .unwrap();
+    db.set_flags(account, "sent-draft", Flags::default())
+        .unwrap();
+    assert!(
+        !db.message_state(account, "sent-draft")
+            .unwrap()
+            .unwrap()
+            .0
+            .draft
+    );
+    db.set_message_folders(account, "sent-draft", &[trash])
+        .unwrap();
+    assert!(
+        !db.message_state(account, "sent-draft")
+            .unwrap()
+            .unwrap()
+            .0
+            .draft,
+        "a sent message moved to Trash is never marked as a draft"
+    );
+
+    // 5. Gmail-style message in both Sent and Trash stays non-draft.
+    let mut gmail_sent = message(account, "gmail-sent");
+    gmail_sent.folders = vec![drafts];
+    gmail_sent.flags.draft = true;
+    db.upsert_message(&gmail_sent, &text("sent on gmail"))
+        .unwrap();
+    gmail_sent.folders = vec![sent, trash];
+    gmail_sent.flags.draft = false;
+    db.upsert_message(&gmail_sent, &text("sent on gmail"))
+        .unwrap();
+    assert!(
+        !db.message_state(account, "gmail-sent")
+            .unwrap()
+            .unwrap()
+            .0
+            .draft,
+        "Sent + Trash is a sent message, not a discarded draft"
+    );
+
+    // 6. Ordinary received and sent mail moved to Trash stay non-draft.
+    let mut received = message(account, "received");
+    received.folders = vec![inbox];
+    db.upsert_message(&received, &text("hi")).unwrap();
+    db.set_message_folders(account, "received", &[trash])
+        .unwrap();
+    assert!(
+        !db.message_state(account, "received")
+            .unwrap()
+            .unwrap()
+            .0
+            .draft
+    );
+
+    // 7. Standard IMAP sibling race: new Trash UID arrives before old Drafts UID is deleted.
+    let mut imap_draft = message(account, "Drafts/1:42");
+    imap_draft.message_id = Some("imap-sibling@example.com".into());
+    imap_draft.folders = vec![drafts];
+    imap_draft.flags.draft = true;
+    db.upsert_message(&imap_draft, &text("reply")).unwrap();
+    let mut imap_trash = message(account, "Trash/2:99");
+    imap_trash.message_id = Some("imap-sibling@example.com".into());
+    imap_trash.folders = vec![trash];
+    imap_trash.flags.draft = false;
+    db.upsert_message(&imap_trash, &text("reply")).unwrap();
+    assert!(
+        db.message_state(account, "Trash/2:99")
+            .unwrap()
+            .unwrap()
+            .0
+            .draft,
+        "Trash copy matching an existing Drafts sibling inherits draft"
+    );
+
+    // 8. If a non-draft copy already exists in Sent with the same Message-ID, Trash copy is not a draft.
+    let mut sent_copy = message(account, "Sent/3:10");
+    sent_copy.message_id = Some("sent-sibling@example.com".into());
+    sent_copy.folders = vec![sent];
+    db.upsert_message(&sent_copy, &text("sent")).unwrap();
+    let mut old_draft = message(account, "Drafts/1:43");
+    old_draft.message_id = Some("sent-sibling@example.com".into());
+    old_draft.folders = vec![drafts];
+    old_draft.flags.draft = true;
+    db.upsert_message(&old_draft, &text("sent")).unwrap();
+    let mut trashed_copy = message(account, "Trash/2:100");
+    trashed_copy.message_id = Some("sent-sibling@example.com".into());
+    trashed_copy.folders = vec![trash];
+    trashed_copy.flags.draft = false;
+    db.upsert_message(&trashed_copy, &text("sent")).unwrap();
+    assert!(
+        !db.message_state(account, "Trash/2:100")
+            .unwrap()
+            .unwrap()
+            .0
+            .draft,
+        "existing Sent copy prevents marking Trash sibling as draft"
+    );
+
+    // 9. rename_message race: foreground Trash read saved dest with draft = false before
+    //    Action::Trash returned Renamed.
+    let mut moved_draft = message(account, "Drafts/1:50");
+    moved_draft.folders = vec![drafts];
+    moved_draft.flags.draft = true;
+    db.upsert_message(&moved_draft, &text("body")).unwrap();
+    let mut race_dest = message(account, "Trash/2:150");
+    race_dest.folders = vec![trash];
+    race_dest.flags.draft = false;
+    db.upsert_message(
+        &race_dest,
+        &MessageBody {
+            missing: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db.rename_message(account, "Drafts/1:50", "Trash/2:150")
+        .unwrap();
+    assert!(
+        db.message_state(account, "Trash/2:150")
+            .unwrap()
+            .unwrap()
+            .0
+            .draft,
+        "rename_message onto an existing Trash row carries draft over"
+    );
+}

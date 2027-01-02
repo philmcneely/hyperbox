@@ -461,9 +461,11 @@ impl Store for SqliteStore {
         folders: &[FolderId],
     ) -> Result<()> {
         let tx = self.conn.transaction().db()?;
-        let (id, _) =
+        let (id, thread) =
             messages::find(&tx, account, remote_id)?.ok_or_else(|| not_found(remote_id))?;
-        messages::set_folders(&tx, account, id, folders)?;
+        if messages::set_folders(&tx, account, id, folders)? {
+            threading::refresh(&tx, thread)?;
+        }
         tx.commit().db()
     }
 
@@ -477,11 +479,11 @@ impl Store for SqliteStore {
             let remote_id = &edit.remote_id;
             let (id, thread) =
                 messages::find(&tx, account, remote_id)?.ok_or_else(|| not_found(remote_id))?;
-            if let Some(flags) = edit.flags {
-                messages::set_flags(&tx, account, remote_id, flags)?;
-            }
             if let Some(folders) = &edit.folders {
                 messages::set_folders(&tx, account, id, folders)?;
+            }
+            if let Some(flags) = edit.flags {
+                messages::set_flags(&tx, account, remote_id, flags)?;
             }
             threads.insert(thread.0);
         }
@@ -506,9 +508,10 @@ impl Store for SqliteStore {
         if old == new {
             return Ok(());
         }
-        if let Some((dest, _)) = messages::find(&tx, account, new)? {
+        if let Some((dest, dest_thread)) = messages::find(&tx, account, new)? {
             // A foreground folder read can see the new UID before the move returns.
-            // Keep its flags and folders, and fill only the body it has not downloaded.
+            // Keep its flags and folders, carry over draft status when moving a draft to Trash,
+            // and fill only the body it has not downloaded.
             let needs_body: bool = tx
                 .query_row(
                     "SELECT body_missing FROM messages WHERE id = ?",
@@ -523,8 +526,16 @@ impl Store for SqliteStore {
                 let code = meta.code.as_deref();
                 messages::set_body(&tx, account, new, &meta.attachments, code, &body)?;
             }
+            let carry_draft =
+                messages::is_draft_row(&tx, id)? && messages::in_trash_not_sent(&tx, dest)?;
             messages::delete(&tx, id)?;
+            if carry_draft {
+                messages::mark_draft(&tx, dest)?;
+            }
             threading::refresh(&tx, thread)?;
+            if dest_thread != thread {
+                threading::refresh(&tx, dest_thread)?;
+            }
         } else {
             tx.execute(
                 "UPDATE messages SET remote_id = ? WHERE id = ?",

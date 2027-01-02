@@ -363,6 +363,7 @@ impl Queue {
         tx.execute_batch(crate::sent_elsewhere::SCHEMA).db()?;
         tx.execute_batch(crate::leftovers::SCHEMA).db()?;
         tx.execute_batch(crate::departed::SCHEMA).db()?;
+        tx.execute_batch(crate::vanished_drafts::SCHEMA).db()?;
         tx.execute(
             "UPDATE outbox SET state = 'failed', error = ?, submitting = 0 WHERE state = 'sending' AND submitting",
             [Error::SendUnconfirmed.to_string()],
@@ -1025,6 +1026,7 @@ impl Queue {
             "draft_retirements",
             "draft_locations",
             "draft_mirrors",
+            "vanished_drafts",
             "local_drafts",
             "action_bases",
             "action_reconcile",

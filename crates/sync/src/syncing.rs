@@ -939,7 +939,7 @@ fn save_folder(
         s.queue.protect_seen(
             account,
             page.steps.iter().filter_map(|step| match step {
-                Step::Save(m) => Some(m.0.remote_id.as_str()),
+                Step::Save { message: m, .. } => Some(m.0.remote_id.as_str()),
                 Step::Skipped(id) | Step::Folders(id, _) | Step::Flags(id, _) => Some(id.as_str()),
                 Step::Delete(..) => None,
             }),
@@ -964,7 +964,14 @@ fn current_cursor(s: &State, account: AccountId) -> Result<Option<SyncCursor>> {
 
 /// A server change, parsed and mapped to local Folder ids.
 enum Step {
-    Save(Box<(MessageMeta, MessageBody)>),
+    Save {
+        message: Box<(MessageMeta, MessageBody)>,
+        /// The raw RFC 5322 headers carry a client-specific unsent-draft marker without any
+        /// `Received:` delivery hop.
+        draft_headers: bool,
+        /// The raw RFC 5322 headers carry a `Received:` delivery hop.
+        has_received: bool,
+    },
     /// A new Message that cannot be parsed: logged, not saved, but seen by a full sync.
     Skipped(String),
     Flags(String, Flags),
@@ -976,7 +983,7 @@ enum Step {
 impl Step {
     fn remote_id(&self) -> &str {
         match self {
-            Self::Save(m) => &m.0.remote_id,
+            Self::Save { message: m, .. } => &m.0.remote_id,
             Self::Skipped(id) | Self::Flags(id, _) | Self::Folders(id, _) | Self::Delete(id, _) => {
                 id
             }
@@ -986,7 +993,7 @@ impl Step {
     /// The Message and all its Folders, when the step says them.
     fn folders(&mut self) -> Option<(&str, &mut Vec<FolderId>)> {
         match self {
-            Self::Save(m) => Some((&m.0.remote_id, &mut m.0.folders)),
+            Self::Save { message: m, .. } => Some((&m.0.remote_id, &mut m.0.folders)),
             Self::Folders(id, folders) => Some((id, folders)),
             Self::Skipped(_) | Self::Flags(..) | Self::Delete(..) => None,
         }
@@ -1064,7 +1071,14 @@ fn parse_page(
                         meta.provider_thread = m.provider_thread;
                         meta.folders = ids(&m.folders);
                         meta.code = codes::code(&meta, &body, now_ms);
-                        Step::Save(Box::new((meta, body)))
+                        let has_received = hyperbox_mime::headers::has_received(&m.raw);
+                        let draft_headers =
+                            !has_received && hyperbox_mime::headers::has_draft_markers(&m.raw);
+                        Step::Save {
+                            message: Box::new((meta, body)),
+                            draft_headers,
+                            has_received,
+                        }
                     }
                     Err(e) => {
                         log::warn!("account {}: skipped a message: {e}", account.0);
@@ -1089,7 +1103,14 @@ fn parse_page(
                             missing: true,
                             ..MessageBody::default()
                         };
-                        Step::Save(Box::new((meta, body)))
+                        let has_received = hyperbox_mime::headers::has_received(&m.headers);
+                        let draft_headers =
+                            !has_received && hyperbox_mime::headers::has_draft_markers(&m.headers);
+                        Step::Save {
+                            message: Box::new((meta, body)),
+                            draft_headers,
+                            has_received,
+                        }
                     }
                     Err(e) => {
                         log::warn!("account {}: skipped a message: {e}", account.0);
@@ -1171,7 +1192,7 @@ fn save(
             .steps
             .iter()
             .filter_map(|step| match step {
-                Step::Save(m) => {
+                Step::Save { message: m, .. } => {
                     m.0.message_id
                         .as_deref()
                         .map(|header| (m.0.remote_id.as_str(), header, m.0.folders.as_slice()))
@@ -1211,6 +1232,41 @@ fn save(
         .iter()
         .find(|f| f.role == Some(FolderRole::Drafts))
         .map(|f| f.id);
+    let trash = folder_list
+        .iter()
+        .find(|f| f.role == Some(FolderRole::Trash))
+        .map(|f| f.id);
+    let draft_roles = crate::vanished_drafts::Roles {
+        drafts,
+        trash,
+        sent,
+    };
+    let has_flag_clear = page
+        .steps
+        .iter()
+        .any(|step| matches!(step, Step::Flags(_, f) if !f.draft));
+    let trashed_in_page: HashSet<String> = if has_flag_clear && trash.is_some() {
+        page.steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Folders(id, folders)
+                    if trash.is_some_and(|t| folders.contains(&t))
+                        && !sent.is_some_and(|s| folders.contains(&s)) =>
+                {
+                    Some(id.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let own: HashSet<String> = std::iter::once(&account_record.address)
+        .chain(account_record.identities.iter().map(|i| &i.address.email))
+        .map(|a| a.to_lowercase())
+        .collect();
+    let mut vanished = crate::vanished_drafts::for_account(&s.queue.conn, account)?;
+    let mut forget_vanished: Vec<String> = Vec::new();
     // Only an Account that sent Messages in the last day looks for their copies.
     let sought = s.queue.outcomes.looks_for(account);
     let mut landed: Vec<MessageId> = Vec::new();
@@ -1267,7 +1323,11 @@ fn save(
         };
     for step in page.steps {
         let done = match step {
-            Step::Save(m) => {
+            Step::Save {
+                message: m,
+                draft_headers,
+                has_received,
+            } => {
                 let (mut meta, body) = *m;
                 if finished.has(&meta.remote_id) {
                     let asks =
@@ -1350,6 +1410,72 @@ fn save(
                 }
                 let body = crate::sent_bodies::fill(&s.queue.conn, account, sent, &mut meta, body)?;
                 crate::sent_bodies::apply_parts(&s.queue.conn, account, sent, &mut meta, &body)?;
+                let in_trash = trash.is_some_and(|t| meta.folders.contains(&t));
+                let in_sent = sent.is_some_and(|f| meta.folders.contains(&f));
+                let in_inbox = inbox.is_some_and(|f| meta.folders.contains(&f));
+                if in_trash && !in_sent && !meta.flags.draft {
+                    let mid = meta
+                        .message_id
+                        .as_deref()
+                        .filter(|id| !id.trim().is_empty());
+                    let sender = meta.from.email.trim();
+                    let own_sender = sender.is_empty() || own.contains(&sender.to_lowercase());
+                    let mut is_vanished = false;
+                    if !in_inbox
+                        && let Some(id) = mid
+                        && let Some(entry) = vanished.get(id)
+                        && (own_sender
+                            || (!sender.is_empty()
+                                && !entry.sender.is_empty()
+                                && sender.eq_ignore_ascii_case(&entry.sender)))
+                    {
+                        let has_other = batch.iter().any(|(m, _)| {
+                            m.message_id.as_deref() == Some(id)
+                                && crate::vanished_drafts::is_non_draft_outside_drafts_and_trash(
+                                    m,
+                                    draft_roles,
+                                )
+                        }) || crate::vanished_drafts::has_non_draft_copy(
+                            store,
+                            account,
+                            id,
+                            Some(&meta.remote_id),
+                            entry.thread,
+                            meta.provider_thread.is_some(),
+                            draft_roles,
+                        )?;
+                        if has_other {
+                            vanished.remove(id);
+                            forget_vanished.push(id.to_owned());
+                        } else {
+                            is_vanished = true;
+                        }
+                    }
+                    let mirrored = crate::vanished_drafts::is_known_mirror(
+                        &s.queue.conn,
+                        account,
+                        &meta.remote_id,
+                        mid,
+                    )?;
+                    let marked = !in_inbox
+                        && own_sender
+                        && (draft_headers
+                            || (!has_received
+                                && mid.is_some_and(hyperbox_mime::headers::is_draft_mirror_id)));
+                    if is_vanished || mirrored || marked {
+                        meta.flags.draft = true;
+                    }
+                } else if crate::vanished_drafts::is_non_draft_outside_drafts_and_trash(
+                    &meta,
+                    draft_roles,
+                ) && let Some(mid) = meta
+                    .message_id
+                    .as_deref()
+                    .filter(|id| !id.trim().is_empty())
+                    && vanished.remove(mid).is_some()
+                {
+                    forget_vanished.push(mid.to_owned());
+                }
                 if let Some(place) = place {
                     waiting.keep(&s.queue.conn, &place, &meta, &body)?;
                     continue;
@@ -1395,7 +1521,18 @@ fn save(
                 if flags != server || (sending.contains(&remote_id) && shown != flags) {
                     covered.push((remote_id.clone(), "flags", true));
                 }
-                store.set_flags(account, &remote_id, shown)
+                let mut stored_flags = shown;
+                if !stored_flags.draft
+                    && trashed_in_page.contains(&remote_id)
+                    && store.message_state(account, &remote_id)?.is_some_and(
+                        |(cur_flags, cur_folders)| {
+                            cur_flags.draft || drafts.is_some_and(|d| cur_folders.contains(&d))
+                        },
+                    )
+                {
+                    stored_flags.draft = true;
+                }
+                store.set_flags(account, &remote_id, stored_flags)
             }
             Step::Folders(remote_id, server) => {
                 count += upsert(store, &mut batch)?;
@@ -1437,6 +1574,15 @@ fn save(
                     if waiting.waits(&remote_id) || waiting.found(&remote_id) {
                         waiting.lose(&s.queue.conn, account, &remote_id)?;
                     }
+                    if let Some((mid, entry)) = crate::vanished_drafts::note_if_draft(
+                        &s.queue.conn,
+                        store,
+                        account,
+                        &remote_id,
+                        draft_roles,
+                    )? {
+                        vanished.insert(mid, entry);
+                    }
                     store.delete_message(account, &remote_id)
                 } else {
                     let server = kept;
@@ -1468,6 +1614,7 @@ fn save(
         }
     }
     count += upsert(store, &mut batch)?;
+    crate::vanished_drafts::forget_all(&s.queue.conn, account, &forget_vanished)?;
     s.queue.deletes_pending |= show;
     saved.changed |= count > 0;
     saved.copies = copies(s, account, landed, sent, drafts);
@@ -1512,7 +1659,7 @@ fn named(steps: &[Step]) -> (Vec<&str>, Vec<&str>) {
     let remotes = steps
         .iter()
         .map(|step| {
-            if let Step::Save(m) = step {
+            if let Step::Save { message: m, .. } = step {
                 headers.extend(m.0.message_id.as_deref());
             }
             step.remote_id()
@@ -1793,7 +1940,7 @@ fn keep_unopened(s: &State, account: AccountId, page: &mut ParsedPage) -> Result
     let mut named = HashSet::new();
     for step in &page.steps {
         let (email, folders) = match step {
-            Step::Save(m) => (m.0.message_id.clone(), &m.0.folders),
+            Step::Save { message: m, .. } => (m.0.message_id.clone(), &m.0.folders),
             Step::Folders(id, on) if on.iter().any(|f| page.unopened.contains(f)) => {
                 (header(id)?, on)
             }
@@ -1804,7 +1951,7 @@ fn keep_unopened(s: &State, account: AccountId, page: &mut ParsedPage) -> Result
     for step in &mut page.steps {
         let deleted = matches!(step, Step::Delete(..));
         let (remote_id, folders) = match step {
-            Step::Save(m) => {
+            Step::Save { message: m, .. } => {
                 let meta = &mut m.0;
                 (&meta.remote_id, &mut meta.folders)
             }
@@ -1920,12 +2067,26 @@ pub(crate) fn sweep_chunk(
     pending.extend(s.queue.finished_since(account, remote_ids, listed)?);
     let asked = s.queue.rechecks_of(account, remote_ids)?;
     let profile = crate::local::account(s.store.as_ref(), account)?;
+    let folders = s.store.folders(account)?;
+    let draft_roles = crate::vanished_drafts::Roles {
+        drafts: folders
+            .iter()
+            .find(|f| f.role == Some(FolderRole::Drafts))
+            .map(|f| f.id),
+        trash: folders
+            .iter()
+            .find(|f| f.role == Some(FolderRole::Trash))
+            .map(|f| f.id),
+        sent: folders
+            .iter()
+            .find(|f| f.role == Some(FolderRole::Sent))
+            .map(|f| f.id),
+    };
     // Labels over IMAP: each label is a mailbox, and the server can hide some of them or
     // refuse to open them. The Gmail API lists every Message, so its scan is complete.
     let labels_over_imap =
         profile.semantics.no_folder && matches!(profile.mail.backend, MailBackend::Imap(_));
     let partial_gmail = if labels_over_imap {
-        let folders = s.store.folders(account)?;
         [FolderRole::All, FolderRole::Spam, FolderRole::Trash]
             .iter()
             .any(|role| {
@@ -1962,6 +2123,13 @@ pub(crate) fn sweep_chunk(
             if asked.contains(remote_id) {
                 s.queue.observed(account, remote_id, None)?;
             }
+            crate::vanished_drafts::note_if_draft(
+                &s.queue.conn,
+                s.store.as_ref(),
+                account,
+                remote_id,
+                draft_roles,
+            )?;
             s.store.delete_message(account, remote_id)
         };
         match result {
