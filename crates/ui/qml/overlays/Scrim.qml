@@ -4,7 +4,8 @@ import Hyperbox.Ui
 // The dimmer behind a modal overlay (.hb-scrim): T.Overlay.modal: Scrim {}
 // The popup sets its opacity to 1 when it opens and to 0 when it closes; it fades in over
 // duration-base (ease-standard) and out over duration-exit (ease-exit). At motion scale 0 both
-// take duration-exit. No click, wheel, hover or drag reaches the page behind it. `instant`: it comes and goes at once, for a motion that draws its own dim.
+// take duration-exit. No click, wheel, hover or drag reaches the page behind it.
+// `instant`: it comes and goes at once, for a motion that draws its own dim.
 Rectangle {
     id: root
 
