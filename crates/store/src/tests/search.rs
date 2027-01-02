@@ -311,6 +311,107 @@ fn in_an_id_matches_one_folder_and_not_the_others_with_its_name() {
     assert_eq!(c.count(&Query::default().and(id(home))).threads, 2);
 }
 
+/// The Threads that each query lists and their count, for an Account with this mail in Travel: kept, in Trash,
+/// in Spam, and a Thread with one Message in Trash and one not.
+fn deleted_mail(account: &Account, queries: &[&str]) -> Vec<(String, Count)> {
+    let mut f = fixture();
+    let account = f.store.add_account(account).unwrap();
+    let list = [
+        folder("TRASH", "Trash", Some(FolderRole::Trash)),
+        folder("SPAM", "Spam", Some(FolderRole::Spam)),
+        folder("SENT", "Sent", Some(FolderRole::Sent)),
+        folder("Label_1", "Travel", None),
+    ];
+    let saved = f.store.set_folders(account, &list).unwrap();
+    let [trash, spam, sent, travel] = [0, 1, 2, 3].map(|at: usize| saved[at].id);
+    let mail = [
+        ("kept", "kept", vec![travel, sent]),
+        ("binned", "binned", vec![travel, sent, trash]),
+        ("junk", "junk", vec![travel, spam]),
+        ("half-old", "half", vec![travel, trash]),
+        ("half-new", "half", vec![travel]),
+    ];
+    for (id, thread, folders) in mail {
+        let mut m = message(account, id);
+        m.provider_thread = Some(thread.into());
+        m.subject = thread.into();
+        m.folders = folders;
+        f.add(&m);
+    }
+    let list = |input: &&str| {
+        let query = match *input {
+            "travel" => Query::default().and(Term::In(FolderRef::Id(travel))),
+            input => query::parse(input).unwrap(),
+        };
+        let query = query.and(Term::Account(account));
+        let rows = f.rows(&query);
+        let all: Vec<ThreadId> = f.rows(&Query::default()).iter().map(|r| r.id).collect();
+        let mut listed: Vec<ThreadId> = rows.iter().map(|r| r.id).collect();
+        let mut matching = f.store.matching_thread_ids(&query, &all).unwrap();
+        listed.sort_unstable();
+        matching.sort_unstable();
+        assert_eq!(matching, listed, "{input}");
+        let mut names: Vec<&str> = rows.iter().map(|r| r.subject.as_str()).collect();
+        names.sort_unstable();
+        (names.join(" "), f.store.count(&query).unwrap())
+    };
+    queries.iter().map(list).collect()
+}
+
+const OF_DELETED: [&str; 7] = [
+    "travel",
+    "in:Travel",
+    "in:Travel binned",
+    "in:sent",
+    "in:trash",
+    "in:spam",
+    "in:trash -in:Travel",
+];
+
+/// Gmail keeps the labels of a Message in Trash and in Spam, and no label lists it.
+#[test]
+fn deleted_mail_is_in_no_label() {
+    let listed = deleted_mail(&gmail_account(2), &OF_DELETED);
+    let names: Vec<&str> = listed.iter().map(|(names, _)| names.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "half kept",
+            "half kept",
+            "",
+            "kept",
+            "binned half",
+            "junk",
+            "binned half",
+        ]
+    );
+    let counts: Vec<u32> = listed.iter().map(|(_, count)| count.unread).collect();
+    assert_eq!(counts, [2, 2, 0, 1, 2, 1, 2]);
+}
+
+/// Fastmail shows a deleted Message in each folder that it keeps.
+#[test]
+fn deleted_mail_stays_in_the_folders_of_other_accounts() {
+    let mut fastmail = imap_account(2);
+    fastmail.semantics.many_folders = true;
+    for account in [imap_account(2), fastmail] {
+        let listed = deleted_mail(&account, &OF_DELETED);
+        let names: Vec<&str> = listed.iter().map(|(names, _)| names.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "binned half junk kept",
+                "binned half junk kept",
+                "binned",
+                "binned kept",
+                "binned half",
+                "junk",
+                "",
+            ]
+        );
+    }
+}
+
 #[test]
 fn is_matches_flags() {
     let c = corpus();
@@ -496,7 +597,13 @@ fn keyset_paging_visits_every_thread_once() {
 #[test]
 fn both_plans_give_the_same_rows() {
     let mut f = fixture();
-    let other = f.store.add_account(&imap_account(2)).unwrap();
+    let other = f.store.add_account(&gmail_account(2)).unwrap();
+    let labels = [
+        folder("TRASH", "Trash", Some(FolderRole::Trash)),
+        folder("INBOX", "Inbox", Some(FolderRole::Inbox)),
+        folder("Label_1", "Travel", None),
+    ];
+    let labels = f.store.set_folders(other, &labels).unwrap();
     let words = ["alpha", "bravo", "charlie", "delta", "echo"];
     let mut seed: u64 = 7;
     let mut next = |n: u64| {
@@ -520,6 +627,12 @@ fn both_plans_give_the_same_rows() {
                 1 => vec![f.archive, f.travel],
                 _ => vec![f.archive],
             };
+        } else {
+            m.folders = match next(3) {
+                0 => vec![labels[1].id, labels[2].id],
+                1 => vec![labels[2].id, labels[0].id],
+                _ => vec![labels[2].id],
+            };
         }
         if next(5) == 0 {
             m.attachments = vec![attachment(false)];
@@ -536,6 +649,8 @@ fn both_plans_give_the_same_rows() {
         "in:inbox",
         "-in:inbox is:unread",
         "in:travel has:attachment",
+        "-in:travel",
+        "in:trash",
         "is:starred -is:automated",
         "echo after:1970-01-01",
         "-echo -delta",

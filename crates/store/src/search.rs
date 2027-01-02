@@ -2,14 +2,14 @@
 //! one of its Messages passes every test.
 
 use hyperbox_core::contract::Result;
-use hyperbox_core::contract::model::{AccountId, ThreadId, ThreadRow};
+use hyperbox_core::contract::model::{AccountId, FolderId, ThreadId, ThreadRow};
 use hyperbox_core::contract::query::{Clause, FolderRef, Query, State, Term};
 use hyperbox_core::contract::store::{Count, Page};
 use rusqlite::Connection;
 use rusqlite::types::Value;
 
 use crate::codec::{Json, role};
-use crate::{Db, text};
+use crate::{Db, folders, text};
 
 const ROW: &str = "SELECT t.id, t.account, t.subject, t.senders, t.snippet, t.date, t.count,
     t.unread, t.starred, t.automated, t.has_attachments, t.code";
@@ -274,9 +274,14 @@ const FTS_PROBE: &str =
     "EXISTS (SELECT 1 FROM message_fts WHERE message_fts MATCH ? AND rowid = m.id)";
 const FTS_SET: &str = "m.id IN (SELECT rowid FROM message_fts WHERE message_fts MATCH ?)";
 const FOLDER_PROBE: &str = "EXISTS (SELECT 1 FROM message_folders mf JOIN folders f \
-    ON f.id = mf.folder WHERE mf.message = m.id AND {folder})";
+    ON f.id = mf.folder WHERE mf.message = m.id AND {folder}{not_deleted})";
 const FOLDER_SET: &str = "m.id IN (SELECT mf.message FROM message_folders mf JOIN folders f \
-    ON f.id = mf.folder WHERE {folder})";
+    ON f.id = mf.folder WHERE {folder}{not_deleted})";
+/// What `{not_deleted}` is in the two forms, with the ids of [`folders::label_bins`].
+const NOT_DELETED_PROBE: &str = " AND (f.id IN ({bins}) OR NOT EXISTS (SELECT 1 \
+    FROM message_folders b WHERE b.message = m.id AND b.folder IN ({bins})))";
+const NOT_DELETED_SET: &str = " AND (f.id IN ({bins}) OR mf.message NOT IN (SELECT message \
+    FROM message_folders WHERE folder IN ({bins})))";
 
 /// The two SQL forms of one clause, before numbering. Rule: each form has at most one `?`, and
 /// only when `value` is set; [`Test::new`] gives that `?` the value's parameter number.
@@ -297,10 +302,20 @@ impl Forms {
         }
     }
 
-    fn folder(test: &str, value: Value) -> Self {
+    /// `bins`: [`folders::label_bins`]. Without one, no Folder leaves out a Message.
+    fn folder(test: &str, value: Value, bins: &[FolderId]) -> Self {
+        let bins: Vec<String> = bins.iter().map(|id| id.0.to_string()).collect();
+        let form = |form: &str, not_deleted: &str| {
+            let not_deleted = match bins.is_empty() {
+                true => String::new(),
+                false => not_deleted.replace("{bins}", &bins.join(", ")),
+            };
+            form.replace("{folder}", test)
+                .replace("{not_deleted}", &not_deleted)
+        };
         Forms {
-            probe: FOLDER_PROBE.replace("{folder}", test),
-            set: FOLDER_SET.replace("{folder}", test),
+            probe: form(FOLDER_PROBE, NOT_DELETED_PROBE),
+            set: form(FOLDER_SET, NOT_DELETED_SET),
             value: Some(value),
             full_text: false,
         }
@@ -335,14 +350,17 @@ impl Test {
             Term::From(v) => Forms::text(Some("sender"), v),
             Term::To(v) => Forms::text(Some("recipients"), v),
             Term::Subject(v) => Forms::text(Some("subject"), v),
-            Term::In(FolderRef::Role(r)) => {
-                Forms::folder("f.role = ?", Value::Text(role(*r).into()))
+            Term::In(folder) => {
+                let (test, value) = match folder {
+                    FolderRef::Role(r) => ("f.role = ?", Value::Text(role(*r).into())),
+                    FolderRef::Name(name) => (
+                        "f.id IN (SELECT value FROM json_each(?))",
+                        Value::Text(crate::codec::json(&folders::named(conn, name)?)?),
+                    ),
+                    FolderRef::Id(id) => ("f.id = ?", Value::Integer(id.0)),
+                };
+                Forms::folder(test, value, &folders::label_bins(conn)?)
             }
-            Term::In(FolderRef::Name(name)) => Forms::folder(
-                "f.id IN (SELECT value FROM json_each(?))",
-                Value::Text(crate::codec::json(&crate::folders::named(conn, name)?)?),
-            ),
-            Term::In(FolderRef::Id(id)) => Forms::folder("f.id = ?", Value::Integer(id.0)),
             Term::Is(State::Unread) => Forms::same("m.seen = 0", None),
             Term::Is(State::Starred) => Forms::same("m.starred = 1", None),
             Term::Is(State::Automated) => Forms::same("m.automated = 1", None),

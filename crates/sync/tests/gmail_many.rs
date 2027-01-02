@@ -10,6 +10,7 @@ use hyperbox_conformance::gmail::{BatchTrash, FakeMailbox, Trouble, UnknownIds};
 use hyperbox_conformance::mail::*;
 use hyperbox_conformance::store::file_store;
 use hyperbox_core::contract::model::{FlagChanges, FolderId, MessageId, ThreadId};
+use hyperbox_core::contract::query::{FolderRef, Query, Term};
 use hyperbox_core::contract::session::Session;
 use hyperbox_core::contract::source::Action;
 use hyperbox_core::contract::store::Page;
@@ -269,6 +270,63 @@ async fn undo_while_the_change_goes_out() {
     t.engine.restore(back.collect()).await.unwrap();
     settled(&t, &gmail).await;
     assert_eq!(state(&t).await, before);
+    t.engine.shutdown().await;
+}
+
+/// The Messages that a list of this Folder shows.
+async fn listed(t: &Setup, folder: FolderId) -> Vec<String> {
+    let query = Query::default().and(Term::In(FolderRef::Id(folder)));
+    let mut ids = Vec::new();
+    for row in t.threads(query).await {
+        let thread = t.engine.read(move |store| store.thread(row.id));
+        ids.extend(thread.await.unwrap().into_iter().map(|(m, _)| m.remote_id));
+    }
+    ids.sort();
+    ids
+}
+
+/// Gmail keeps the label of a Message in Trash, and the sync brings it: the label does not show
+/// the Message until it leaves Trash, in Hyperbox or on the website.
+#[tokio::test(flavor = "multi_thread")]
+async fn mail_in_trash_is_not_in_its_label_until_it_comes_back() {
+    let (t, gmail) = synced(3).await;
+    connect(&t, &gmail);
+    for id in ["m1", "m2", "m3"] {
+        gmail.mailbox().change(id, &["Label_1"], &[]);
+    }
+    settled(&t, &gmail).await;
+    let (label, trash) = (t.folder_id("Label_1").await, t.folder_id("TRASH").await);
+    assert_eq!(listed(&t, label).await, ["m1", "m2", "m3"]);
+
+    let account = t.account;
+    let kept = t.engine.read(move |store| {
+        let thread = store.threads_for_remote(account, &["m3".into()])?[0];
+        Ok(store.thread(thread)?[0].0.id)
+    });
+    let kept = kept.await.unwrap();
+    let before = mail(&t).await;
+    let (ids, back): (Vec<_>, Vec<_>) = (before.into_iter())
+        .filter(|(_, id, _)| *id != kept)
+        .map(|(thread, id, folders)| (thread, (id, folders)))
+        .unzip();
+    for thread in ids {
+        t.engine.trash(thread).await.unwrap();
+    }
+    assert_eq!(listed(&t, label).await, ["m3"], "at once");
+    settled(&t, &gmail).await;
+    assert!(state(&t).await["m1"].contains(&"Label_1".into()));
+    assert_eq!(listed(&t, label).await, ["m3"], "after the sync");
+    assert_eq!(listed(&t, trash).await, ["m1", "m2"]);
+
+    gmail.mailbox().change("m1", &[], &["TRASH"]);
+    settled(&t, &gmail).await;
+    assert_eq!(listed(&t, label).await, ["m1", "m3"], "from the website");
+
+    t.engine.restore(back).await.unwrap();
+    assert_eq!(listed(&t, label).await, ["m1", "m2", "m3"], "undo");
+    settled(&t, &gmail).await;
+    assert_eq!(listed(&t, label).await, ["m1", "m2", "m3"]);
+    assert!(listed(&t, trash).await.is_empty());
     t.engine.shutdown().await;
 }
 
