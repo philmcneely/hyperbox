@@ -719,9 +719,10 @@ impl Host for AppHost {
                 })
             })
             .collect();
+        let account_record = s.account(account);
         Ok(json!({
             "thread": Id::Thread(thread).to_string(),
-            "subject": crate::view::title(&messages, &folders),
+            "subject": crate::view::title(&messages, account_record.as_ref(), &folders),
             "untrusted": UNTRUSTED,
             "messages": list,
         }))

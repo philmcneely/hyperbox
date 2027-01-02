@@ -40,7 +40,7 @@ _Avoid_: Conversation, chain
 A named collection of Messages within one Account; a Message may sit in several Folders at once (a Gmail label is a Folder).
 _Avoid_: Label, tag, mailbox, category
 
-A Thread appears in a Folder when any of its Messages is in that Folder.
+A Thread appears in a Folder when any of its Messages is in that Folder. On Gmail a Message in Trash or Spam keeps its labels, but appears only in Trash or Spam.
 
 **Parent**:
 The Folder that a Folder is inside. A Folder without one is at the top level.

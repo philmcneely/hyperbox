@@ -29,6 +29,22 @@ pub fn named(conn: &Connection, name: &str) -> Result<Vec<FolderId>> {
     Ok(found.iter().map(|f| f.id).collect())
 }
 
+/// Trash and Spam of each Account where the Folders are labels (Gmail). A deleted Message keeps
+/// its labels there, so that they are back when it leaves Trash, and no label lists it.
+pub fn label_bins(conn: &Connection) -> Result<Vec<FolderId>> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT f.id FROM folders f JOIN accounts a ON a.id = f.account
+             WHERE f.role IN ('trash', 'spam') AND json_extract(a.semantics, '$.no_folder')
+             ORDER BY f.id",
+        )
+        .db()?;
+    stmt.query_map([], |r| r.get(0).map(FolderId))
+        .db()?
+        .collect::<rusqlite::Result<_>>()
+        .db()
+}
+
 fn read(conn: &Connection, sql: &str, params: impl Params) -> Result<Vec<Folder>> {
     let mut stmt = conn.prepare_cached(sql).db()?;
     stmt.query_map(params, |r| {

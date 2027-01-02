@@ -17,6 +17,9 @@ import Hyperbox.Ui
 // Images are the composition's own (`insertImage`): a click on one, or the Menu key or Shift F10
 // beside it, opens its menu: Small, Best fit, Original size and Delete.
 // In plain text mode (`plainText`) there are no formats and every paste is text.
+// The signature under the text is the host's block and no text of the editor. A click on it
+// (`selectBlock`) or Select all selects it (`blockSelected`, the host shows it), and Backspace or Delete
+// then removes it (`blockRemoved`). The text keeps the focus: whatever is typed or pasted goes there.
 T.TextArea {
     id: area
 
@@ -28,6 +31,14 @@ T.TextArea {
     // A list over the text that takes some keys first (SnippetPicker): takes(event) says whether
     // it wants the key, press(event) runs it.
     property QtObject keyHandler: null
+    // Until the next key, press, change of the text or change of the focus.
+    property bool blockSelected: false
+    signal blockRemoved()
+    function selectBlock() {
+        forceActiveFocus(Qt.MouseFocusReason)
+        deselect()
+        blockSelected = true
+    }
     readonly property alias format: formatter
     readonly property alias linkEditor: linkLoader
 
@@ -132,6 +143,9 @@ T.TextArea {
     // Qt keeps that promise only after a click or a caret set from here: a new TextEdit takes its caret
     // for a mark of the focus, and drops a selection made with the keys when the focus leaves.
     Component.onCompleted: deselect()
+    onPressed: blockSelected = false
+    onTextChanged: blockSelected = false
+    onActiveFocusChanged: blockSelected = false
 
     RichTextFormatter {
         id: formatter
@@ -170,6 +184,8 @@ T.TextArea {
     // the command palette.
     Keys.onShortcutOverride: event => event.accepted = action(event) !== null || (keyHandler?.takes(event) ?? false)
     Keys.onPressed: event => {
+        const block = blockSelected
+        blockSelected = false
         if (keyHandler?.takes(event)) {
             keyHandler.press(event)
             event.accepted = true
@@ -178,6 +194,19 @@ T.TextArea {
         const run = action(event)
         if (run) {
             run()
+            event.accepted = true
+            return
+        }
+        if (event.matches(StandardKey.SelectAll)) {
+            selectAll()
+            blockSelected = true
+            event.accepted = true
+            return
+        }
+        if (block && !readOnly && (event.key === Qt.Key_Backspace || event.key === Qt.Key_Delete)
+                && (event.modifiers & ~Qt.KeypadModifier) === Qt.NoModifier) {
+            remove(selectionStart, selectionEnd)
+            blockRemoved()
             event.accepted = true
             return
         }

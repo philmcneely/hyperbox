@@ -176,6 +176,50 @@ pub fn envelope(raw: &[u8]) -> (Option<String>, Vec<String>) {
     (sender, recipients)
 }
 
+/// Header fields that mail clients write only on unsent drafts and strip before sending.
+pub fn draft_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("X-Hyperbox-Draft-Revision")
+        || name.eq_ignore_ascii_case("X-Uniform-Type-Identifier")
+        || name.eq_ignore_ascii_case("X-Mozilla-Draft-Info")
+}
+
+/// Whether `raw` carries any `Received:` delivery hop header.
+pub fn has_received(raw: &[u8]) -> bool {
+    !values(raw, "Received").is_empty()
+}
+
+/// Whether `raw` carries an unsent-draft header from Hyperbox, Apple Mail, or Thunderbird,
+/// without any `Received:` delivery hop.
+pub fn has_draft_markers(raw: &[u8]) -> bool {
+    if has_received(raw) {
+        return false;
+    }
+    values(raw, "X-Hyperbox-Draft-Revision")
+        .iter()
+        .any(|v| v.trim().parse::<i64>().is_ok_and(|rev| rev > 0))
+        || values(raw, "X-Uniform-Type-Identifier")
+            .iter()
+            .any(|v| v.trim().eq_ignore_ascii_case("com.apple.mail-draft"))
+        || values(raw, "X-Mozilla-Draft-Info")
+            .iter()
+            .any(|v| !v.trim().is_empty())
+}
+
+/// Whether `message_id` (without angle brackets) is a Hyperbox server-draft mirror id
+/// (`hyperbox-draft-<uuid>@hyperbox.invalid`).
+pub fn is_draft_mirror_id(message_id: &str) -> bool {
+    hyperbox_core::contract::source::DraftMirror::key_in(message_id).is_some_and(|key| {
+        key.len() == 36
+            && key.bytes().enumerate().all(|(i, b)| {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    b == b'-'
+                } else {
+                    b.is_ascii_hexdigit()
+                }
+            })
+    })
+}
+
 /// The message without its `Bcc` fields, so blind recipients stay hidden from the others.
 pub fn without_bcc(raw: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw.len());
@@ -281,5 +325,68 @@ mod tests {
             without_bcc(b"To: a@example.com\r\n\r\nx"),
             b"To: a@example.com\r\n\r\nx"
         );
+    }
+
+    #[test]
+    fn draft_markers_only_match_undelivered_drafts() {
+        // Positive cases: Hyperbox, Apple Mail, Thunderbird drafts without Received hops.
+        assert!(has_draft_markers(
+            b"X-Hyperbox-Draft-Revision: 2\r\nFrom: me@example.com\r\n\r\nHi"
+        ));
+        assert!(has_draft_markers(
+            b"X-Uniform-Type-Identifier: com.apple.mail-draft\r\nFrom: me@example.com\r\n\r\n"
+        ));
+        assert!(has_draft_markers(
+            b"X-Mozilla-Draft-Info: internal/draft; vcard=0\r\nFrom: me@example.com\r\n\r\n"
+        ));
+
+        // Negative cases: any Received hop disqualifies (spoofed/delivered mail).
+        for raw in [
+            b"Received: from mx.example.org\r\nX-Hyperbox-Draft-Revision: 2\r\n\r\n".as_slice(),
+            b"Received: from mx.example.org\r\nX-Uniform-Type-Identifier: com.apple.mail-draft\r\n\r\n",
+            b"Received: from mx.example.org\r\nX-Mozilla-Draft-Info: internal/draft\r\n\r\n",
+            // Invalid or non-draft values.
+            b"X-Hyperbox-Draft-Revision: 0\r\n\r\n",
+            b"X-Hyperbox-Draft-Revision: nope\r\n\r\n",
+            b"X-Uniform-Type-Identifier: com.apple.mail-note\r\n\r\n",
+            b"X-Mozilla-Draft-Info:    \r\n\r\n",
+            // Ordinary sent or received mail.
+            b"From: me@example.com\r\nTo: lina@example.com\r\nSubject: Re: Hi\r\n\r\nSent",
+            // Draft header in the body, not the header block.
+            b"From: me@example.com\r\n\r\nX-Mozilla-Draft-Info: internal/draft\r\n",
+        ] {
+            assert!(
+                !has_draft_markers(raw),
+                "{}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+
+        // Received-hop detection.
+        assert!(has_received(
+            b"Received: from mx.example.org by mail.example.com\r\nFrom: a@b\r\n\r\n"
+        ));
+        assert!(!has_received(
+            b"From: a@b\r\n\r\nReceived: only in the body\r\n"
+        ));
+
+        // Mirror Message-ID check.
+        assert!(is_draft_mirror_id(
+            "hyperbox-draft-01234567-89ab-4cde-8fab-0123456789ab@hyperbox.invalid"
+        ));
+        assert!(!is_draft_mirror_id(
+            "hyperbox-draft-not-a-uuid@hyperbox.invalid"
+        ));
+        assert!(!is_draft_mirror_id("0123456789abcdef@example.com"));
+        assert!(!is_draft_mirror_id(""));
+
+        // Fuzz-style: arbitrary bytes never panic.
+        let alphabet = b"X-Hyperbox-Draft-RevisionUniformTypeMozillaInfoReceived:0123\r\n \t";
+        for input in inputs(alphabet, 2000) {
+            let _ = has_draft_markers(&input);
+            if let Ok(s) = std::str::from_utf8(&input) {
+                let _ = is_draft_mirror_id(s);
+            }
+        }
     }
 }

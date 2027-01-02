@@ -183,6 +183,11 @@ pub fn phrase(column: Option<&str>, value: &str) -> Option<String> {
     })
 }
 
+/// An FTS5 query that matches `value` as the start of a word, in all columns.
+pub fn prefix(value: &str) -> Option<String> {
+    phrase(None, value).map(|quoted| quoted + "*")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

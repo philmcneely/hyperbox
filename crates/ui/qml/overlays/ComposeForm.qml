@@ -85,7 +85,8 @@ T.Control {
     property string quoteLabel: qsTr("Show quoted text")
     signal quoteOpened()
     // The signature: the app's block (a Component), under the person's text and above the folded
-    // quote, or after the quote (`signatureBelow`). It is not text in the editor.
+    // quote, or after the quote (`signatureBelow`). It is not text in the editor, but the
+    // editor selects it: its item has `selected`, `clicked()` and `removeClicked()`.
     property Component signatureBlock: null
     property bool signatureBelow: false
     readonly property alias signatureItem: signatureLoader.item
@@ -439,6 +440,21 @@ T.Control {
                     Component.onCompleted: if (control.body) load(control.body, "")
 
                     keyHandler: snippetPicker
+                    onBlockRemoved: control.signatureItem?.removeClicked()
+                    Connections {
+                        target: control.signatureItem
+                        // The caret goes where a click under the text puts it.
+                        function onClicked() {
+                            bodyEdit.cursorPosition = bodyEdit.length
+                            bodyEdit.selectBlock()
+                        }
+                    }
+                    Binding {
+                        target: control.signatureItem
+                        property: "selected"
+                        value: bodyEdit.blockSelected
+                        when: control.signatureItem !== null
+                    }
                     SpellCheck {
                         id: spellCheck
                         editor: bodyEdit

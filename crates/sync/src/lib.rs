@@ -87,6 +87,7 @@ mod sending;
 mod sent_bodies;
 mod sent_elsewhere;
 mod syncing;
+mod vanished_drafts;
 mod watching;
 mod whole_folder;
 pub use folder_list::FolderList;

@@ -572,6 +572,8 @@ pub struct ThreadListModelRust {
     thread_count: i32,
     /// Reloads started so far: each reload's number orders its answer.
     started: u64,
+    /// The reloads of one query generation that run: a reload for a newer query stops them.
+    reading: (u64, Vec<AbortHandle>),
     /// The number of the last reload applied; an older answer that comes later is dropped.
     applied: u64,
     hidden: HashMap<ThreadId, Hidden>,
@@ -621,6 +623,8 @@ struct Loaded {
     generation: u64,
     limit: u32,
     draft_limit: u32,
+    /// The checked rows when the read started.
+    asked: Vec<ThreadId>,
     rows: Vec<Row>,
     total: Count,
     matches: Count,
@@ -646,6 +650,63 @@ fn window<T>(
         room = room.saturating_sub(1);
         fits
     });
+}
+
+/// Reads on after `threads`, the first page of `query`, until the page has each of the `checked`
+/// Threads that the view still holds. New mail on top pushes the last rows out of the page, and a
+/// Thread that leaves the rows loses its check. No row between is left out, because the next page
+/// starts after the last row.
+fn read_to_checked(
+    store: &dyn Store,
+    query: &Query,
+    threads: &mut Vec<ThreadRow>,
+    checked: &[ThreadId],
+    leaving: impl Fn(ThreadId) -> bool,
+) -> hyperbox_core::contract::Result<()> {
+    let mut got: HashSet<ThreadId> = threads.iter().map(|t| t.id).collect();
+    let outside: Vec<ThreadId> = (checked.iter().copied())
+        .filter(|id| !got.contains(id))
+        .collect();
+    if outside.is_empty() {
+        return Ok(());
+    }
+    let mut missing: HashSet<ThreadId> = store
+        .matching_thread_ids(query, &outside)?
+        .into_iter()
+        .collect();
+    // `window` keeps Threads that leave also from below the page.
+    let last = threads.iter().rfind(|t| !leaving(t.id));
+    let mut before = last.map(|t| (t.date, t.id));
+    let mut limit = PAGE;
+    while !missing.is_empty() {
+        let page = store.threads(query, Page { before, limit })?;
+        let Some(last) = page.last() else {
+            break;
+        };
+        before = Some((last.date, last.id));
+        limit = limit.saturating_mul(2);
+        for row in page {
+            if missing.is_empty() {
+                break;
+            }
+            missing.remove(&row.id);
+            if got.insert(row.id) {
+                threads.push(row);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether the answer `rows` has no row for a `checked` Thread that its read was not `asked` for.
+fn leaves_out_a_check(checked: &[ThreadId], asked: &[ThreadId], rows: &[Row]) -> bool {
+    if checked == asked {
+        return false;
+    }
+    let known: HashSet<ThreadId> = (asked.iter().copied())
+        .chain(rows.iter().map(|r| r.thread.id))
+        .collect();
+    checked.iter().any(|id| !known.contains(id))
 }
 
 impl Drop for ThreadListModelRust {
@@ -978,89 +1039,118 @@ impl qobject::ThreadListModel {
             } else {
                 Vec::new()
             };
+        let checked = self.checked_rows();
+        let asked = checked.clone();
         let sending = self.sending_ids();
         let number = self.started + 1;
         self.as_mut().rust_mut().started = number;
         // The store can still list the Threads that leave: without them the page is short, and an
         // Inbox with more mail looks empty.
         let leaving = Arc::new(self.leaving(number));
+        let new_search = view.search.is_some() && self.rows_generation != generation;
+        let mut many = view.search.is_some() && self.page_rows() >= PAGE as usize;
         let qt = self.qt_thread();
         let s = service();
-        s.spawn(async move {
+        if self.reading.0 != generation {
+            let (_, old) = std::mem::take(&mut self.as_mut().rust_mut().reading);
+            old.iter().for_each(AbortHandle::abort);
+        }
+        let task = s.spawn(async move {
             let page = Page {
                 before: None,
                 limit: limit.saturating_add(leaving.len()),
             };
+            if new_search {
+                let view = view.clone();
+                let first = s
+                    .list_read(move |store| store.threads(&view.query(store)?, page))
+                    .await;
+                // An error comes again in the whole read, which reports it.
+                if let Ok(threads) = first {
+                    many = threads.len() >= page.limit as usize;
+                    if many {
+                        let rows = rows(s, threads);
+                        let _ = qt.queue(move |model| model.show_first(generation, rows));
+                    }
+                }
+            }
             let gone = leaving.clone();
             let pinned = pinned(s, &view).await;
             let pinned_ids: HashSet<ThreadId> = pinned.keys().copied().collect();
-            let read = s
-                .list_read(move |store| {
-                    let folders = view.folders(store)?;
-                    if view.mailbox == Mailbox::Drafts && view.search.is_none() {
-                        let mut headers =
-                            store.draft_headers(view.scope, draft_limit.saturating_add(1))?;
-                        let more = headers.len() > draft_limit as usize;
-                        headers.truncate(draft_limit as usize);
-                        let total = Count {
-                            threads: headers.len() as u32,
-                            unread: 0,
-                        };
-                        let drafts: Vec<_> = headers
-                            .into_iter()
-                            .map(|d| {
-                                serde_json::json!({
-                                    "id": d.id.0, "account": d.account.0, "messageId": d.message_id, "remote": d.remote_id,
-                                    "to": d.to.iter().map(view::display_name).collect::<Vec<_>>(),
-                                    "subject": d.subject, "snippet": d.snippet, "updated": d.date,
-                                })
+            let read = move |store: &dyn Store| {
+                let folders = view.folders(store)?;
+                if view.mailbox == Mailbox::Drafts && view.search.is_none() {
+                    let mut headers =
+                        store.draft_headers(view.scope, draft_limit.saturating_add(1))?;
+                    let more = headers.len() > draft_limit as usize;
+                    headers.truncate(draft_limit as usize);
+                    let total = Count {
+                        threads: headers.len() as u32,
+                        unread: 0,
+                    };
+                    let drafts: Vec<_> = headers
+                        .into_iter()
+                        .map(|d| {
+                            serde_json::json!({
+                                "id": d.id.0, "account": d.account.0, "messageId": d.message_id, "remote": d.remote_id,
+                                "to": d.to.iter().map(view::display_name).collect::<Vec<_>>(),
+                                "subject": d.subject, "snippet": d.snippet, "updated": d.date,
                             })
-                            .collect();
-                        return Ok((
-                            Vec::new(),
-                            total,
-                            total,
-                            Vec::new(),
-                            folders,
-                            Some((serde_json::json!({ "rows": drafts, "more": more }).to_string(), more)),
-                            HashMap::new(),
-                        ));
+                        })
+                        .collect();
+                    return Ok((
+                        Vec::new(),
+                        total,
+                        total,
+                        Vec::new(),
+                        folders,
+                        Some((serde_json::json!({ "rows": drafts, "more": more }).to_string(), more)),
+                        HashMap::new(),
+                    ));
+                }
+                let query = view.query(store)?;
+                let mut threads = store.threads(&query, page)?;
+                window(&mut threads, |t| t.id, limit, |id| leaving.has(id));
+                // A fired reminder holds its Thread on top, wherever its own date is.
+                let checked: Vec<ThreadId> =
+                    checked.into_iter().filter(|id| !pinned.contains_key(id)).collect();
+                read_to_checked(store, &query, &mut threads, &checked, |id| leaving.has(id))?;
+                let matches = store.count(&query)?;
+                if !view.only.any() {
+                    // The Threads of fired reminders are on top; one the store's Inbox
+                    // does not hold counts as a kept row.
+                    let ids: Vec<ThreadId> = pinned.keys().copied().collect();
+                    let rows = if ids.is_empty() { Vec::new() } else { store.thread_rows(&ids)? };
+                    let mut total = matches;
+                    for row in rows.iter().filter(|r| !threads.iter().any(|t| t.id == r.id)) {
+                        total.threads += 1;
+                        total.unread += u32::from(row.unread);
                     }
-                    let query = view.query(store)?;
-                    let mut threads = store.threads(&query, page)?;
-                    window(&mut threads, |t| t.id, limit, |id| leaving.has(id));
-                    let matches = store.count(&query)?;
-                    if !view.only.any() {
-                        // The Threads of fired reminders are on top; one the store's Inbox
-                        // does not hold counts as a kept row.
-                        let ids: Vec<ThreadId> = pinned.keys().copied().collect();
-                        let rows = if ids.is_empty() { Vec::new() } else { store.thread_rows(&ids)? };
-                        let mut total = matches;
-                        for row in rows.iter().filter(|r| !threads.iter().any(|t| t.id == r.id)) {
-                            total.threads += 1;
-                            total.unread += u32::from(row.unread);
-                        }
-                        let extra = display::merge_pinned(&mut threads, rows, &pinned);
-                        let sending = read_sending(store, &query, &sending, &threads, &pinned)?;
-                        return Ok((threads, total, matches, extra, folders, None, sending));
-                    }
-                    let all = view.query_all(store)?;
-                    let total = store.count(&all)?;
-                    let got: HashSet<ThreadId> = threads.iter().map(|t| t.id).collect();
-                    let missing: Vec<ThreadId> =
-                        shown.into_iter().filter(|id| !got.contains(id)).collect();
-                    let mut kept = Vec::new();
-                    if !missing.is_empty() {
-                        let still = store.matching_thread_ids(&all, &missing)?;
-                        let matching: HashSet<ThreadId> =
-                            store.matching_thread_ids(&query, &still)?.into_iter().collect();
-                        kept = still.iter().copied().filter(|id| !matching.contains(id)).collect();
-                        display::merge_kept(&mut threads, store.thread_rows(&still)?);
-                    }
+                    let extra = display::merge_pinned(&mut threads, rows, &pinned);
                     let sending = read_sending(store, &query, &sending, &threads, &pinned)?;
-                    Ok((threads, total, matches, kept, folders, None, sending))
-                })
-                .await;
+                    return Ok((threads, total, matches, extra, folders, None, sending));
+                }
+                let all = view.query_all(store)?;
+                let total = store.count(&all)?;
+                let got: HashSet<ThreadId> = threads.iter().map(|t| t.id).collect();
+                let missing: Vec<ThreadId> =
+                    shown.into_iter().filter(|id| !got.contains(id)).collect();
+                let mut kept = Vec::new();
+                if !missing.is_empty() {
+                    let still = store.matching_thread_ids(&all, &missing)?;
+                    let matching: HashSet<ThreadId> =
+                        store.matching_thread_ids(&query, &still)?.into_iter().collect();
+                    kept = still.iter().copied().filter(|id| !matching.contains(id)).collect();
+                    display::merge_kept(&mut threads, store.thread_rows(&still)?);
+                }
+                let sending = read_sending(store, &query, &sending, &threads, &pinned)?;
+                Ok((threads, total, matches, kept, folders, None, sending))
+            };
+            // The count of a search with many matches reads them all.
+            let read = match many {
+                true => s.search_read(read).await,
+                false => s.list_read(read).await,
+            };
             match read {
                 Ok((mut threads, mut total, mut matches, mut kept, folders, drafts, sending)) => {
                     // The store still counts a Thread that leaves: the counts leave it out too.
@@ -1083,6 +1173,7 @@ impl qobject::ThreadListModel {
                         generation,
                         limit,
                         draft_limit,
+                        asked,
                         rows,
                         total,
                         matches,
@@ -1118,6 +1209,26 @@ impl qobject::ThreadListModel {
                 }
             }
         });
+        let mut rust = self.as_mut().rust_mut();
+        rust.reading.0 = generation;
+        rust.reading.1.retain(|task| !task.is_finished());
+        rust.reading.1.push(task);
+    }
+
+    /// Shows the first page of a new search. Its count comes after it, with the whole read.
+    fn show_first(mut self: Pin<&mut Self>, generation: u64, mut rows: Vec<Row>) {
+        if self.generation != generation
+            || self.rows_generation == generation
+            || self.server.local.is_some()
+            || self.holding()
+        {
+            return;
+        }
+        rows.retain(|r| !self.is_out(r.thread.id));
+        rows.truncate(PAGE as usize);
+        self.as_mut().rust_mut().rows_generation = generation;
+        self.as_mut().replace_rows(rows);
+        self.prune_checked();
     }
 
     /// Takes the answer of a reload, unless a newer one or another view came first.
@@ -1127,6 +1238,7 @@ impl qobject::ThreadListModel {
             generation,
             limit,
             draft_limit,
+            asked,
             rows,
             total,
             matches,
@@ -1144,6 +1256,11 @@ impl qobject::ThreadListModel {
         }
         if self.local_ready && (limit as usize) < self.page_rows() {
             // A local page appended while this read was in flight.
+            self.reload();
+            return;
+        }
+        if leaves_out_a_check(&self.checked_rows(), &asked, &rows) {
+            // The person checked it while this read was in flight.
             self.reload();
             return;
         }
@@ -1171,6 +1288,14 @@ impl qobject::ThreadListModel {
         // The rows of this read are the store's: none came in for a send yet.
         rust.sending_extra.clear();
         self.apply(rows, total, more, number);
+    }
+
+    /// The checked rows that a reload must not lose. A selected folder does not need its rows.
+    fn checked_rows(&self) -> Vec<ThreadId> {
+        match self.whole {
+            Some(_) => Vec::new(),
+            None => self.selection.ids().to_vec(),
+        }
     }
 
     /// The loaded rows of the store's page: not the kept ones, nor the ones a send brought in.
@@ -2105,6 +2230,67 @@ mod tests {
         assert_eq!(page(&[], 3), [1, 2, 3]);
         assert_eq!(page(&[1, 2, 3], 3), [1, 2, 3, 4, 5, 6]);
         assert_eq!(page(&[2, 8], 3), [1, 2, 3, 4, 8]);
+    }
+
+    /// New mail pushed checked rows out of the page: the read goes on to the last of them and no
+    /// further, without a gap. A checked Thread that left the view does not come back.
+    #[test]
+    fn a_page_goes_on_to_the_last_checked_thread() {
+        use hyperbox_core::contract::model::FolderRole;
+        use hyperbox_core::contract::source::RemoteFolder;
+        let mut store = hyperbox_store::SqliteStore::in_memory().unwrap();
+        let account = crate::service::gmail_api_account("omar@example.org", "Work", 1);
+        let account = store.add_account(&account).unwrap();
+        let folders = [("INBOX", FolderRole::Inbox), ("TRASH", FolderRole::Trash)]
+            .map(|(remote, role)| RemoteFolder::new(remote, remote, Some(role)));
+        let folders = store.set_folders(account, &folders).unwrap();
+        for n in 0..300 {
+            let raw = format!("From: Lina <lina@example.com>\r\nSubject: {n}\r\n\r\nText.\r\n");
+            let id = format!("m{n}");
+            let (mut meta, body) =
+                hyperbox_mime::parse(raw.as_bytes(), account, &id, None).unwrap();
+            meta.date = 1_000_000 - n;
+            meta.folders = vec![folders[usize::from(n == 299)].id];
+            meta.provider_thread = Some(format!("t{n}"));
+            store.upsert_message(&meta, &body).unwrap();
+        }
+        let page = |query: &Query, limit| {
+            let before = None;
+            store.threads(query, Page { before, limit }).unwrap()
+        };
+        let ids = |rows: &[ThreadRow]| rows.iter().map(|t| t.id).collect::<Vec<_>>();
+        let inbox = Query::unified_inbox();
+        let all = ids(&page(&inbox, 1000));
+        let trashed = page(&Query::default(), 1000).pop().unwrap().id;
+        assert!(all.len() == 299 && !all.contains(&trashed));
+        let read = |checked: &[ThreadId], leaving: &[ThreadId]| {
+            let mut threads = page(&inbox, 60);
+            let leaves = |id| leaving.contains(&id);
+            window(&mut threads, |t| t.id, 50, leaves);
+            read_to_checked(&store, &inbox, &mut threads, checked, leaves).unwrap();
+            ids(&threads)
+        };
+        assert_eq!(read(&[], &[]), all[..50]);
+        assert_eq!(read(&[all[3], trashed, ThreadId(9999)], &[]), all[..50]);
+        assert_eq!(read(&[all[50]], &[]), all[..51]);
+        assert_eq!(read(&[all[250], all[52]], &[]), all[..251]);
+        // Row 58 leaves, and `window` kept it from below the page.
+        let mut kept = read(&[all[55]], &[all[58]]);
+        kept.retain(|id| *id != all[58]);
+        assert_eq!(kept, all[..56]);
+    }
+
+    #[test]
+    fn a_row_checked_during_a_read_asks_for_a_new_one() {
+        let ids = |v: &[i64]| v.iter().copied().map(ThreadId).collect::<Vec<_>>();
+        let out =
+            |checked: &[i64], asked: &[i64]| leaves_out_a_check(&ids(checked), &ids(asked), &[]);
+        assert!(out(&[1, 2], &[1]), "the read did not look for 2");
+        assert!(!out(&[1], &[1, 2]), "the person took 2 out");
+        assert!(
+            !out(&[1, 2], &[2, 1]),
+            "the view does not hold them any more"
+        );
     }
 
     #[test]

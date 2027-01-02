@@ -56,7 +56,8 @@ pub fn find(
 }
 
 /// Sets the Message's flags. The caller refreshes its Thread. An Account on the Gmail API or
-/// Graph keeps a saved answered flag (`keeps_answered`).
+/// Graph keeps a saved answered flag (`keeps_answered`). A draft that is in Trash (and not Sent)
+/// keeps its draft flag even when a server or another client clears it on the way to Trash.
 pub fn set_flags(
     conn: &Connection,
     account: AccountId,
@@ -64,7 +65,21 @@ pub fn set_flags(
     flags: Flags,
 ) -> Result<Option<ThreadId>> {
     conn.prepare_cached(
-        "UPDATE messages SET seen = ?1, starred = ?2, draft = ?4,
+        "UPDATE messages SET seen = ?1, starred = ?2,
+             draft = ?4 OR (
+                 (draft OR EXISTS (
+                     SELECT 1 FROM message_folders mf JOIN folders f ON f.id = mf.folder
+                     WHERE mf.message = messages.id AND f.role = 'drafts'
+                 ))
+                 AND EXISTS (
+                     SELECT 1 FROM message_folders mf JOIN folders f ON f.id = mf.folder
+                     WHERE mf.message = messages.id AND f.role = 'trash'
+                 )
+                 AND NOT EXISTS (
+                     SELECT 1 FROM message_folders mf JOIN folders f ON f.id = mf.folder
+                     WHERE mf.message = messages.id AND f.role = 'sent'
+                 )
+             ),
              answered = ?3 OR (answered AND (SELECT json_extract(mail, '$.backend')
                  FROM accounts WHERE id = ?5) IN ('gmail_rest', 'graph'))
          WHERE account = ?5 AND remote_id = ?6 RETURNING thread",
@@ -91,6 +106,7 @@ struct Own {
     thread: ThreadId,
     answered: bool,
     body_missing: bool,
+    was_draft: bool,
 }
 
 /// Saves the Message, threads it and indexes it. Call in a transaction. `keep_answered`: the
@@ -105,8 +121,13 @@ pub fn upsert(
 ) -> Result<MessageId> {
     let own: Option<Own> = conn
         .prepare_cached(
-            "SELECT id, thread, answered, body_missing FROM messages
-             WHERE account = ? AND remote_id = ?",
+            "SELECT m.id, m.thread, m.answered, m.body_missing,
+                 m.draft OR EXISTS (
+                     SELECT 1 FROM message_folders mf JOIN folders f ON f.id = mf.folder
+                     WHERE mf.message = m.id AND f.role = 'drafts'
+                 )
+             FROM messages m
+             WHERE m.account = ? AND m.remote_id = ?",
         )
         .db()?
         .query_row(params![meta.account.0, meta.remote_id], |r| {
@@ -115,6 +136,7 @@ pub fn upsert(
                 thread: ThreadId(r.get(1)?),
                 answered: r.get(2)?,
                 body_missing: r.get(3)?,
+                was_draft: r.get(4)?,
             })
         })
         .optional()
@@ -131,6 +153,19 @@ pub fn upsert(
     };
     let answered =
         meta.flags.answered || (keep_answered && own.as_ref().is_some_and(|o| o.answered));
+    let mut draft = meta.flags.draft;
+    if !draft && folders_in_trash_not_sent(conn, meta.account, &meta.folders)? {
+        if own.as_ref().is_some_and(|o| o.was_draft) {
+            draft = true;
+        } else if own.is_none()
+            && let Some(mid) = meta
+                .message_id
+                .as_deref()
+                .filter(|id| !id.trim().is_empty())
+        {
+            draft = has_draft_sibling(conn, meta.account, mid, &meta.from.email)?;
+        }
+    }
     let refs = json(&meta.references)?;
     let sender = json(&meta.from)?;
     let reply_to = json(&meta.reply_to)?;
@@ -158,7 +193,7 @@ pub fn upsert(
         &meta.flags.seen,
         &meta.flags.starred,
         &answered,
-        &meta.flags.draft,
+        &draft,
         &attachments,
         &has_attachments,
         &meta.automated,
@@ -337,25 +372,145 @@ pub fn recent_messages(
     Ok(missing)
 }
 
+/// Whether `folders` of `account` include Trash and do not include Sent.
+fn folders_in_trash_not_sent(
+    conn: &Connection,
+    account: AccountId,
+    folders: &[FolderId],
+) -> Result<bool> {
+    let mut role_of = conn
+        .prepare_cached("SELECT role FROM folders WHERE id = ? AND account = ?")
+        .db()?;
+    let (mut in_trash, mut in_sent) = (false, false);
+    for f in folders {
+        let role: Option<String> = role_of
+            .query_row([f.0, account.0], |r| r.get(0))
+            .optional()
+            .db()?
+            .flatten();
+        match role.as_deref() {
+            Some("trash") => in_trash = true,
+            Some("sent") => in_sent = true,
+            _ => {}
+        }
+    }
+    Ok(in_trash && !in_sent)
+}
+
+/// Whether `account` already has a stored draft with `message_id` and the same sender, and no
+/// non-draft copy outside Drafts and Trash: covers an IMAP move from Drafts to Trash when the new
+/// UID arrives before the old Drafts UID is removed.
+fn has_draft_sibling(
+    conn: &Connection,
+    account: AccountId,
+    message_id: &str,
+    sender_email: &str,
+) -> Result<bool> {
+    conn.prepare_cached(
+        "SELECT EXISTS (
+             SELECT 1 FROM messages m
+             WHERE m.account = ?1 AND m.message_id = ?2
+               AND json_extract(m.sender, '$.email') = ?3 COLLATE NOCASE
+               AND (m.draft OR EXISTS (
+                   SELECT 1 FROM message_folders mf JOIN folders f ON f.id = mf.folder
+                   WHERE mf.message = m.id AND f.role = 'drafts'
+               ))
+         ) AND NOT EXISTS (
+             SELECT 1 FROM messages m
+             WHERE m.account = ?1 AND m.message_id = ?2
+               AND NOT m.draft
+               AND (
+                   EXISTS (
+                       SELECT 1 FROM message_folders mf JOIN folders f ON f.id = mf.folder
+                       WHERE mf.message = m.id AND f.role = 'sent'
+                   )
+                   OR NOT EXISTS (
+                       SELECT 1 FROM message_folders mf JOIN folders f ON f.id = mf.folder
+                       WHERE mf.message = m.id AND f.role IN ('drafts', 'trash')
+                   )
+               )
+         )",
+    )
+    .db()?
+    .query_row(params![account.0, message_id, sender_email], |r| r.get(0))
+    .db()
+}
+
+/// Whether the stored row `id` is currently a draft (its flag is set or it sits in Drafts).
+pub fn is_draft_row(conn: &Connection, id: MessageId) -> Result<bool> {
+    conn.prepare_cached(
+        "SELECT m.draft OR EXISTS (
+             SELECT 1 FROM message_folders mf JOIN folders f ON f.id = mf.folder
+             WHERE mf.message = m.id AND f.role = 'drafts'
+         ) FROM messages m WHERE m.id = ?",
+    )
+    .db()?
+    .query_row([id.0], |r| r.get(0))
+    .db()
+}
+
+/// Whether the stored row `id` sits in Trash and not in Sent.
+pub fn in_trash_not_sent(conn: &Connection, id: MessageId) -> Result<bool> {
+    conn.prepare_cached(
+        "SELECT EXISTS (
+             SELECT 1 FROM message_folders mf JOIN folders f ON f.id = mf.folder
+             WHERE mf.message = ?1 AND f.role = 'trash'
+         ) AND NOT EXISTS (
+             SELECT 1 FROM message_folders mf JOIN folders f ON f.id = mf.folder
+             WHERE mf.message = ?1 AND f.role = 'sent'
+         )",
+    )
+    .db()?
+    .query_row([id.0], |r| r.get(0))
+    .db()
+}
+
+/// Marks the stored row `id` as a draft.
+pub fn mark_draft(conn: &Connection, id: MessageId) -> Result<()> {
+    conn.prepare_cached("UPDATE messages SET draft = 1 WHERE id = ?")
+        .db()?
+        .execute([id.0])
+        .db()?;
+    Ok(())
+}
+
 /// Puts the Message in exactly these Folders. Each must be a Folder of `account`, else
-/// [`Error::NotFound`]. Call in a transaction.
+/// [`Error::NotFound`]. Call in a transaction. Returns whether a draft moving from Drafts into
+/// Trash (not Sent) had its `draft` flag set so it stays recognized as a draft.
 pub fn set_folders(
     conn: &Connection,
     account: AccountId,
     id: MessageId,
     folders: &[FolderId],
-) -> Result<()> {
-    let mut known = conn
-        .prepare_cached("SELECT 1 FROM folders WHERE id = ? AND account = ?")
+) -> Result<bool> {
+    let mut role_of = conn
+        .prepare_cached("SELECT role FROM folders WHERE id = ? AND account = ?")
         .db()?;
+    let (mut in_trash, mut in_sent) = (false, false);
     for f in folders {
-        if !known.exists([f.0, account.0]).db()? {
-            return Err(Error::NotFound(format!(
-                "folder {} in account {}",
-                f.0, account.0
-            )));
+        let role: Option<String> = role_of
+            .query_row([f.0, account.0], |r| r.get(0))
+            .optional()
+            .db()?
+            .ok_or_else(|| Error::NotFound(format!("folder {} in account {}", f.0, account.0)))?;
+        match role.as_deref() {
+            Some("trash") => in_trash = true,
+            Some("sent") => in_sent = true,
+            _ => {}
         }
     }
+    let mark = in_trash
+        && !in_sent
+        && conn
+            .prepare_cached(
+                "SELECT NOT m.draft AND EXISTS (
+                     SELECT 1 FROM message_folders mf JOIN folders f ON f.id = mf.folder
+                     WHERE mf.message = m.id AND f.role = 'drafts'
+                 ) FROM messages m WHERE m.id = ?",
+            )
+            .db()?
+            .query_row([id.0], |r| r.get::<_, bool>(0))
+            .db()?;
     conn.execute("DELETE FROM message_folders WHERE message = ?", [id.0])
         .db()?;
     let mut add = conn
@@ -364,7 +519,10 @@ pub fn set_folders(
     for f in folders {
         add.execute([id.0, f.0]).db()?;
     }
-    Ok(())
+    if mark {
+        mark_draft(conn, id)?;
+    }
+    Ok(mark)
 }
 
 /// Removes the Message and its index entry. The caller refreshes its Thread.

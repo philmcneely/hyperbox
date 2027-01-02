@@ -1,8 +1,12 @@
 //! `threads()`: every query Term, negation, Thread matching, paging, and the two plans.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use hyperbox_core::contract::query::{self, Clause, FolderRef, State, Term};
 use hyperbox_core::contract::store::Count;
 use hyperbox_core::folder_path::nest;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
 use super::*;
 use crate::search::Plan;
@@ -311,6 +315,107 @@ fn in_an_id_matches_one_folder_and_not_the_others_with_its_name() {
     assert_eq!(c.count(&Query::default().and(id(home))).threads, 2);
 }
 
+/// The Threads that each query lists and their count, for an Account with this mail in Travel: kept, in Trash,
+/// in Spam, and a Thread with one Message in Trash and one not.
+fn deleted_mail(account: &Account, queries: &[&str]) -> Vec<(String, Count)> {
+    let mut f = fixture();
+    let account = f.store.add_account(account).unwrap();
+    let list = [
+        folder("TRASH", "Trash", Some(FolderRole::Trash)),
+        folder("SPAM", "Spam", Some(FolderRole::Spam)),
+        folder("SENT", "Sent", Some(FolderRole::Sent)),
+        folder("Label_1", "Travel", None),
+    ];
+    let saved = f.store.set_folders(account, &list).unwrap();
+    let [trash, spam, sent, travel] = [0, 1, 2, 3].map(|at: usize| saved[at].id);
+    let mail = [
+        ("kept", "kept", vec![travel, sent]),
+        ("binned", "binned", vec![travel, sent, trash]),
+        ("junk", "junk", vec![travel, spam]),
+        ("half-old", "half", vec![travel, trash]),
+        ("half-new", "half", vec![travel]),
+    ];
+    for (id, thread, folders) in mail {
+        let mut m = message(account, id);
+        m.provider_thread = Some(thread.into());
+        m.subject = thread.into();
+        m.folders = folders;
+        f.add(&m);
+    }
+    let list = |input: &&str| {
+        let query = match *input {
+            "travel" => Query::default().and(Term::In(FolderRef::Id(travel))),
+            input => query::parse(input).unwrap(),
+        };
+        let query = query.and(Term::Account(account));
+        let rows = f.rows(&query);
+        let all: Vec<ThreadId> = f.rows(&Query::default()).iter().map(|r| r.id).collect();
+        let mut listed: Vec<ThreadId> = rows.iter().map(|r| r.id).collect();
+        let mut matching = f.store.matching_thread_ids(&query, &all).unwrap();
+        listed.sort_unstable();
+        matching.sort_unstable();
+        assert_eq!(matching, listed, "{input}");
+        let mut names: Vec<&str> = rows.iter().map(|r| r.subject.as_str()).collect();
+        names.sort_unstable();
+        (names.join(" "), f.store.count(&query).unwrap())
+    };
+    queries.iter().map(list).collect()
+}
+
+const OF_DELETED: [&str; 7] = [
+    "travel",
+    "in:Travel",
+    "in:Travel binned",
+    "in:sent",
+    "in:trash",
+    "in:spam",
+    "in:trash -in:Travel",
+];
+
+/// Gmail keeps the labels of a Message in Trash and in Spam, and no label lists it.
+#[test]
+fn deleted_mail_is_in_no_label() {
+    let listed = deleted_mail(&gmail_account(2), &OF_DELETED);
+    let names: Vec<&str> = listed.iter().map(|(names, _)| names.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "half kept",
+            "half kept",
+            "",
+            "kept",
+            "binned half",
+            "junk",
+            "binned half",
+        ]
+    );
+    let counts: Vec<u32> = listed.iter().map(|(_, count)| count.unread).collect();
+    assert_eq!(counts, [2, 2, 0, 1, 2, 1, 2]);
+}
+
+/// Fastmail shows a deleted Message in each folder that it keeps.
+#[test]
+fn deleted_mail_stays_in_the_folders_of_other_accounts() {
+    let mut fastmail = imap_account(2);
+    fastmail.semantics.many_folders = true;
+    for account in [imap_account(2), fastmail] {
+        let listed = deleted_mail(&account, &OF_DELETED);
+        let names: Vec<&str> = listed.iter().map(|(names, _)| names.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "binned half junk kept",
+                "binned half junk kept",
+                "binned",
+                "binned kept",
+                "binned half",
+                "junk",
+                "",
+            ]
+        );
+    }
+}
+
 #[test]
 fn is_matches_flags() {
     let c = corpus();
@@ -496,7 +601,13 @@ fn keyset_paging_visits_every_thread_once() {
 #[test]
 fn both_plans_give_the_same_rows() {
     let mut f = fixture();
-    let other = f.store.add_account(&imap_account(2)).unwrap();
+    let other = f.store.add_account(&gmail_account(2)).unwrap();
+    let labels = [
+        folder("TRASH", "Trash", Some(FolderRole::Trash)),
+        folder("INBOX", "Inbox", Some(FolderRole::Inbox)),
+        folder("Label_1", "Travel", None),
+    ];
+    let labels = f.store.set_folders(other, &labels).unwrap();
     let words = ["alpha", "bravo", "charlie", "delta", "echo"];
     let mut seed: u64 = 7;
     let mut next = |n: u64| {
@@ -520,6 +631,12 @@ fn both_plans_give_the_same_rows() {
                 1 => vec![f.archive, f.travel],
                 _ => vec![f.archive],
             };
+        } else {
+            m.folders = match next(3) {
+                0 => vec![labels[1].id, labels[2].id],
+                1 => vec![labels[2].id, labels[0].id],
+                _ => vec![labels[2].id],
+            };
         }
         if next(5) == 0 {
             m.attachments = vec![attachment(false)];
@@ -536,6 +653,8 @@ fn both_plans_give_the_same_rows() {
         "in:inbox",
         "-in:inbox is:unread",
         "in:travel has:attachment",
+        "-in:travel",
+        "in:trash",
         "is:starred -is:automated",
         "echo after:1970-01-01",
         "-echo -delta",
@@ -570,6 +689,40 @@ fn both_plans_give_the_same_rows() {
                 let Some(last) = collect.last() else { break };
                 page.before = Some((last.date, last.id));
             }
+        }
+    }
+
+    // The start of a word, typed in the search field: short ones read the text of the newest
+    // Threads first.
+    let every = f.store.search_ids(&Query::default()).unwrap();
+    for input in [
+        "a",
+        "al",
+        "alp",
+        "z",
+        "S",
+        "sam@e",
+        "-alpha e",
+        "alpha b",
+        "in:travel a",
+        "-in:inbox is:unread d",
+        "has:attachment c",
+        "from:sam after:1970-01-01 br",
+        "is:starred -is:automated e",
+    ] {
+        let query = query::parse_search(input).unwrap();
+        let everything = f.store.search_ids(&query).unwrap();
+        for limit in [1, 7, 60] {
+            assert_eq!(pages(&f, &query, limit), everything, "{input} {limit}");
+        }
+        let matching = f.store.matching_thread_ids(&query, &every).unwrap();
+        assert_eq!(matching, everything, "{input}");
+        for some in every.chunks(40) {
+            let wanted: Vec<_> = (some.iter().copied())
+                .filter(|id| everything.contains(id))
+                .collect();
+            let matching = f.store.matching_thread_ids(&query, some).unwrap();
+            assert_eq!(matching, wanted, "{input}");
         }
     }
     // Both ways out of the scan plan ran.
@@ -824,6 +977,97 @@ fn the_scan_probes_messages_by_thread_also_with_an_account_clause() {
         assert!(
             !steps.iter().any(|s| s.contains("account=?")),
             "{query:?}: {steps:?}"
+        );
+    }
+}
+
+/// One letter that is not in the newest mail: the search index finds it in the oldest.
+#[test]
+fn a_short_word_is_found_below_the_newest_threads() {
+    let mut f = fixture();
+    let count = crate::peek::THREADS as i64 + 60;
+    for i in 0..count {
+        let mut m = message(f.account, &format!("m{i}"));
+        m.subject = "Plan".into();
+        m.date = i;
+        f.add_with(&m, if i == 3 { "A Quiet day" } else { "A day" });
+    }
+    let query = query::parse_search("q").unwrap();
+    let found = f.rows(&query);
+    assert_eq!(found.iter().map(|r| r.date).collect::<Vec<_>>(), [3]);
+    assert_eq!(f.store.count(&query).unwrap().threads, 1);
+}
+
+/// A phrase is in one text: the end of the subject and the start of the sender are not one.
+#[test]
+fn a_short_word_after_a_sign_keeps_its_phrase() {
+    let mut f = fixture();
+    let mut m = message(f.account, "m");
+    m.subject = "Meet at noon".into();
+    m.from = person("Lina", "lina@example.com");
+    f.add_with(&m, "See you");
+    let found = |input: &str| f.rows(&query::parse_search(input).unwrap()).len();
+    assert_eq!(found("at-n"), 1);
+    assert_eq!(found("lina@e"), 1);
+    assert_eq!(found("noon-l"), 0);
+    assert_eq!(found("at-e"), 0);
+}
+
+/// FTS5 joins the lists of all the words with a prefix each time it opens a query for it: 0.2 s
+/// for one letter in a large mailbox. So a full page of a short prefix opens none, and a longer
+/// prefix is never looked up again for each Message.
+#[test]
+fn a_prefix_does_not_open_the_search_index_for_each_message() {
+    let mut f = fixture();
+    for i in 0..60 {
+        let mut m = message(f.account, &format!("m{i}"));
+        m.date = i;
+        m.folders = vec![f.inbox];
+        f.add_with(&m, "Change of plan");
+    }
+    let page = Page {
+        before: None,
+        limit: 50,
+    };
+    let opened = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&opened);
+    f.store
+        .conn
+        .authorizer(Some(move |context: AuthContext<'_>| {
+            if let AuthAction::Read { table_name, .. } = context.action {
+                seen.fetch_or(table_name == "message_fts", Ordering::Relaxed);
+            }
+            Authorization::Allow
+        }))
+        .unwrap();
+    for input in ["c", "ch", "in:inbox c"] {
+        let query = query::parse_search(input).unwrap();
+        let rows = f.store.threads(&query, page).unwrap();
+        assert_eq!(rows.len(), 50, "{input}");
+        assert!(!opened.load(Ordering::Relaxed), "{input}");
+    }
+    let query = query::parse_search("cha").unwrap();
+    assert_eq!(f.store.threads(&query, page).unwrap().len(), 50);
+    assert!(opened.load(Ordering::Relaxed));
+
+    for scan_probes in [false, true] {
+        let mut plan = Plan::new(&f.store.conn, &query, page).unwrap();
+        for test in &mut plan.tests {
+            test.scan_probes = scan_probes;
+        }
+        let sql = format!("EXPLAIN QUERY PLAN {}", plan.scan_sql());
+        let mut stmt = f.store.conn.prepare(&sql).unwrap();
+        let steps: Vec<String> = stmt
+            .query_map(rusqlite::params_from_iter(&plan.params), |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(!steps.iter().any(|s| s.contains("CORRELATED")), "{steps:?}");
+        assert!(
+            steps.iter().any(|s| s.contains("LIST SUBQUERY")),
+            "{steps:?}"
         );
     }
 }

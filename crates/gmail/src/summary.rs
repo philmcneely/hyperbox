@@ -21,6 +21,7 @@ pub const HEADERS: &[&str] = &[
     "Message-ID",
     "In-Reply-To",
     "References",
+    "Received",
     "Content-Type",
     "Auto-Submitted",
     "Precedence",
@@ -43,6 +44,9 @@ pub const HEADERS: &[&str] = &[
     "X-CSA-Complaints",
     "X-Mailgun-Sid",
     "X-Mailgun-Variables",
+    "X-Hyperbox-Draft-Revision",
+    "X-Uniform-Type-Identifier",
+    "X-Mozilla-Draft-Info",
 ];
 
 /// The most characters of a snippet, as `hyperbox-mime` makes them.
@@ -255,5 +259,45 @@ mod tests {
             s.headers,
             b"From: Lina <lina@example.com>\r\nSubject: Dinner\r\n\r\n"
         );
+        for name in [
+            "Received",
+            "X-Hyperbox-Draft-Revision",
+            "X-Uniform-Type-Identifier",
+            "X-Mozilla-Draft-Info",
+        ] {
+            assert!(HEADERS.contains(&name), "missing metadata header {name}");
+        }
+    }
+
+    #[test]
+    fn received_header_blocks_draft_markers_in_gmail_summary() {
+        let delivered: Message = serde_json::from_str(
+            r#"{"id":"m2","threadId":"t1","labelIds":["TRASH"],
+                "internalDate":"1762851600999","snippet":"spoofed",
+                "payload":{"headers":[
+                    {"name":"Received","value":"from relay.example.org by mx.example.com"},
+                    {"name":"From","value":"me@example.com"},
+                    {"name":"X-Hyperbox-Draft-Revision","value":"2"},
+                    {"name":"X-Uniform-Type-Identifier","value":"com.apple.mail-draft"},
+                    {"name":"X-Mozilla-Draft-Info","value":"internal/draft"}]}}"#,
+        )
+        .unwrap();
+        let delivered = summary(delivered);
+        assert!(hyperbox_mime::headers::has_received(&delivered.headers));
+        assert!(!hyperbox_mime::headers::has_draft_markers(
+            &delivered.headers
+        ));
+
+        let draft: Message = serde_json::from_str(
+            r#"{"id":"m3","threadId":"t1","labelIds":["TRASH"],
+                "internalDate":"1762851600999","snippet":"unsent",
+                "payload":{"headers":[
+                    {"name":"From","value":"me@example.com"},
+                    {"name":"X-Uniform-Type-Identifier","value":"com.apple.mail-draft"}]}}"#,
+        )
+        .unwrap();
+        let draft = summary(draft);
+        assert!(!hyperbox_mime::headers::has_received(&draft.headers));
+        assert!(hyperbox_mime::headers::has_draft_markers(&draft.headers));
     }
 }

@@ -47,7 +47,8 @@ T.Control {
     // Part 2): a note says the reply is sent without the quote.
     property bool quoteMissing: false
     // The signature: the app's block (a Component), under the text and above the folded quote, or
-    // after the quote (`signatureBelow`). It is not text in the editor.
+    // after the quote (`signatureBelow`). It is not text in the editor, but the editor
+    // selects it: its item has `selected`, `clicked()` and `removeClicked()`.
     property Component signatureBlock: null
     property bool signatureBelow: false
     readonly property var signatureItem: signatureAbove.item ?? signatureAfter.item
@@ -349,6 +350,17 @@ T.Control {
                 Component.onCompleted: cursorPosition = length
 
                 keyHandler: snippetPicker
+                onBlockRemoved: root.signatureItem?.removeClicked()
+                Connections {
+                    target: root.signatureItem
+                    function onClicked() { body.selectBlock() }
+                }
+                Binding {
+                    target: root.signatureItem
+                    property: "selected"
+                    value: body.blockSelected
+                    when: !!root.signatureItem
+                }
                 SpellCheck {
                     id: spellCheck
                     editor: body

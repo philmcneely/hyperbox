@@ -202,15 +202,21 @@ pub fn reader(
     folders: &[Folder],
     own: &[&str],
 ) -> Reader {
-    // Gmail keeps the draft flag and the Draft label in Trash. Do not offer a discarded reply as a
-    // draft or as a message to answer. Keep a draft-only thread readable.
-    let has_reply_target = thread.iter().any(|(meta, _)| !is_draft(meta, folders));
+    // Do not offer a discarded reply as a draft or as a message to answer. Keep a draft-only
+    // thread readable.
+    let has_reply_target = thread
+        .iter()
+        .any(|(meta, _)| !is_draft_in(meta, account, folders));
     let discarded = |meta: &MessageMeta| {
-        has_reply_target && is_draft(meta, folders) && has_role(meta, folders, FolderRole::Trash)
+        has_reply_target
+            && is_draft_in(meta, account, folders)
+            && has_role(meta, folders, FolderRole::Trash)
     };
     let can_add = hyperbox_sync::filed(thread.iter().map(|(m, _)| m), folders, account).is_some();
     Reader {
-        subject: title(thread, folders).unwrap_or_default().to_owned(),
+        subject: title(thread, Some(account), folders)
+            .unwrap_or_default()
+            .to_owned(),
         account: AccountView {
             id: account.id.0,
             name: account.name.clone(),
@@ -231,8 +237,15 @@ pub fn reader(
 
 /// The title of a thread, as its row in the list has it: the subject of its oldest message that is
 /// not a draft. A thread of drafts has that of the oldest one.
-pub fn title<'a>(thread: &'a [(MessageMeta, MessageBody)], folders: &[Folder]) -> Option<&'a str> {
-    let sent = thread.iter().find(|(m, _)| !is_draft(m, folders));
+pub fn title<'a>(
+    thread: &'a [(MessageMeta, MessageBody)],
+    account: Option<&Account>,
+    folders: &[Folder],
+) -> Option<&'a str> {
+    let sent = thread.iter().find(|(m, _)| match account {
+        Some(account) => !is_draft_in(m, account, folders),
+        None => !is_draft(m, folders),
+    });
     sent.or(thread.first()).map(|(m, _)| m.subject.as_str())
 }
 
@@ -245,6 +258,19 @@ fn has_role(meta: &MessageMeta, folders: &[Folder], role: FolderRole) -> bool {
 /// The draft flag, or a message in Drafts. `folders` are those of its Account.
 fn is_draft(meta: &MessageMeta, folders: &[Folder]) -> bool {
     meta.flags.draft || has_role(meta, folders, FolderRole::Drafts)
+}
+
+/// [`is_draft`], or a Hyperbox server-draft mirror that landed in Trash without the flag (and not
+/// in Sent), for example from an older store or an IMAP expunge-to-Trash server.
+fn is_draft_in(meta: &MessageMeta, account: &Account, folders: &[Folder]) -> bool {
+    is_draft(meta, folders)
+        || (has_role(meta, folders, FolderRole::Trash)
+            && !has_role(meta, folders, FolderRole::Sent)
+            && is_own(&meta.from, account)
+            && meta
+                .message_id
+                .as_deref()
+                .is_some_and(hyperbox_mime::headers::is_draft_mirror_id))
 }
 
 /// The person's own Message while it leaves, as the reader shows it, from its Outbox preview: under
@@ -269,7 +295,7 @@ pub fn message_view(
 ) -> MessageView {
     let html = crate::html::shows_html(body);
     let plain = !html && crate::html::renders(body);
-    let draft = is_draft(meta, folders);
+    let draft = is_draft_in(meta, account, folders);
     let paths = Paths::new(folders);
     MessageView {
         id: meta.id.0,
@@ -739,6 +765,94 @@ mod tests {
         assert_eq!(cards(&thread), [(7, false)]);
         thread[1].0.folders = vec![FolderId(2)];
         assert_eq!(cards(&thread), [(7, false), (8, true)]);
+    }
+
+    #[test]
+    fn a_trashed_hyperbox_draft_mirror_without_the_flag_stays_hidden_in_its_thread() {
+        const KEY: &str = "01234567-89ab-4cde-8fab-0123456789ab";
+        let folders = [
+            folder(1, "Inbox", Some(FolderRole::Inbox)),
+            folder(2, "Sent", Some(FolderRole::Sent)),
+            folder(3, "Drafts", Some(FolderRole::Drafts)),
+            folder(4, "Trash", Some(FolderRole::Trash)),
+        ];
+        let me = person(None, "me@example.com");
+        let lina = person(Some("Lina"), "lina@example.com");
+        let received = MessageMeta {
+            subject: "The plan".into(),
+            ..message(lina.clone(), vec![me.clone()], vec![FolderId(1)])
+        };
+        let trashed_mirror = MessageMeta {
+            id: MessageId(8),
+            subject: "Re: The plan".into(),
+            message_id: Some(DraftMirror::message_id_of(KEY)),
+            ..message(me.clone(), vec![lina.clone()], vec![FolderId(4)])
+        };
+        assert!(!trashed_mirror.flags.draft);
+
+        let thread = [
+            (trashed_mirror, MessageBody::default()),
+            (received.clone(), MessageBody::default()),
+        ];
+        let view = reader(&thread, &account(), &folders, &["me@example.com"]);
+        let cards: Vec<_> = view.messages.iter().map(|m| (m.id, m.draft)).collect();
+        assert_eq!(cards, [(7, false)], "discarded reply mirror is hidden");
+        assert_eq!(view.subject, "The plan", "mirror does not hijack subject");
+        assert_eq!(
+            title(&thread, Some(&account()), &folders),
+            Some("The plan"),
+            "view::title matches reader subject for trashed draft mirror"
+        );
+
+        // Standalone trashed mirror stays readable as a draft card, not a sent message.
+        let solo = reader(&thread[..1], &account(), &folders, &["me@example.com"]);
+        assert_eq!(
+            solo.messages
+                .iter()
+                .map(|m| (m.id, m.draft, m.draft_key.as_deref()))
+                .collect::<Vec<_>>(),
+            [(8, true, Some(KEY))]
+        );
+
+        // Forged received mail from Lina in Trash with a mirror-like Message-ID stays visible.
+        let forged = MessageMeta {
+            id: MessageId(9),
+            message_id: Some(DraftMirror::message_id_of(KEY)),
+            ..message(lina.clone(), vec![me.clone()], vec![FolderId(4)])
+        };
+        let with_forged = [
+            (received.clone(), MessageBody::default()),
+            (forged, MessageBody::default()),
+        ];
+        let forged_cards: Vec<_> = reader(&with_forged, &account(), &folders, &["me@example.com"])
+            .messages
+            .into_iter()
+            .map(|m| (m.id, m.draft))
+            .collect();
+        assert_eq!(forged_cards, [(7, false), (9, false)]);
+
+        // A message in Sent + Trash (or a normal sent reply in Trash) is never hidden.
+        let sent_in_trash = MessageMeta {
+            id: MessageId(10),
+            message_id: Some("sent-reply@example.com".into()),
+            ..message(me.clone(), vec![lina.clone()], vec![FolderId(4)])
+        };
+        let sent_and_trash = MessageMeta {
+            id: MessageId(11),
+            message_id: Some(DraftMirror::message_id_of(KEY)),
+            ..message(me, vec![lina], vec![FolderId(2), FolderId(4)])
+        };
+        let with_sent = [
+            (received, MessageBody::default()),
+            (sent_in_trash, MessageBody::default()),
+            (sent_and_trash, MessageBody::default()),
+        ];
+        let sent_cards: Vec<_> = reader(&with_sent, &account(), &folders, &["me@example.com"])
+            .messages
+            .into_iter()
+            .map(|m| (m.id, m.draft))
+            .collect();
+        assert_eq!(sent_cards, [(7, false), (10, false), (11, false)]);
     }
 
     /// The answer to a message can have an older date than that message while it is a draft.

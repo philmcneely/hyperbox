@@ -182,7 +182,7 @@ T.Popup {
     modal: true
     focus: true
     closePolicy: T.Popup.NoAutoClose
-    T.Overlay.modal: Item {}
+    T.Overlay.modal: Scrim { color: "transparent"; instant: true } // the stage draws the dim
 
     onAboutToShow: {
         aim()

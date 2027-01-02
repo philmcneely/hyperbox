@@ -559,3 +559,23 @@ fn a_removed_account_ends_its_grant_at_fastmail() {
     assert_eq!(sent["client_id"], "client-old");
     assert_eq!(test.refresh_token(id), None);
 }
+
+/// The account stays, so its sign-in must still work.
+#[test]
+fn a_removal_that_the_store_refuses_keeps_the_fastmail_sign_in() {
+    let servers = Servers::new(ADDRESS);
+    servers.answers("refresh_token=fm-old", revoked(), 100);
+    let (test, id) = servers.start_saved("fm-remove-refused", None);
+    let store = rusqlite::Connection::open(test.dir.join("mail.sqlite")).unwrap();
+    let trigger = "CREATE TRIGGER refuse BEFORE DELETE ON accounts
+         BEGIN SELECT RAISE(ABORT, 'refused'); END";
+    store.execute_batch(trigger).unwrap();
+
+    assert!(test.block_on(test.service.remove_account(id)).is_err());
+    assert!(test.service.account(id).is_some());
+    assert!(stored(&test, id).is_some());
+    assert_eq!(test.refresh_token(id).as_deref(), Some("fm-old"));
+    // A revocation runs in the background, so a wrong one gets time to come.
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(servers.requests("/revoke").is_empty());
+}
